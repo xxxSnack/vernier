@@ -300,8 +300,7 @@ pub fn run_research(ctx: &StockContext, llm: Option<&LlmConfig>) -> ResearchRepo
     let rets: Vec<f64> = closes.windows(2).filter(|w| w[0] > 0.0).map(|w| (w[1] / w[0]).ln()).collect();
     let vol_annual = stdev(&rets) * 252.0_f64.sqrt() * 100.0;
     let atr_pct = if price > 0.0 && ind.atr14.is_finite() { ind.atr14 / price * 100.0 } else { 0.0 };
-    let peak = closes.iter().fold(0.0_f64, |a, b| a.max(*b));
-    let max_dd = closes.iter().fold((peak, 0.0_f64), |(p, dd), c| { let np = p.max(*c); (np, dd.min(if np > 0.0 { *c / np - 1.0 } else { 0.0 })) }).1 * 100.0;
+    let max_dd = closes.iter().fold((0.0_f64, 0.0_f64), |(p, dd), c| { let np = p.max(*c); (np, dd.min(if np > 0.0 { *c / np - 1.0 } else { 0.0 })) }).1 * 100.0;
     let (news_score, catalysts, news_risks) = news_sentiment(&ctx.news);
     let mut risk_ids = vec![
         led.add_ev("risk", "ATR14 占价", format!("{:.2}", atr_pct), "%", "14日", "真实K线计算", "calc", TIER_INFER),
@@ -591,5 +590,31 @@ mod tests {
         assert!(validate_report(&report).is_empty(), "issues: {:?}", validate_report(&report));
         assert_eq!(report.quality_grade, "A");
         assert!(report.evidence.iter().any(|e| e.source.contains("F10")));
+    }
+
+    #[test]
+    fn research_max_drawdown_uses_running_peak() {
+        for (closes, expected) in [
+            ([10.0, 11.0, 12.0, 13.0], "0.0"),
+            ([20.0, 10.0, 15.0, 25.0], "-50.0"),
+            ([10.0, 20.0, 15.0, 30.0], "-25.0"),
+            ([10.0, 9.0, 8.0, 7.0], "-30.0"),
+            ([10.0; 4], "0.0"),
+        ] {
+            let mut ctx = sample_stock_context();
+            ctx.bars.truncate(closes.len());
+            for (bar, close) in ctx.bars.iter_mut().zip(closes) {
+                bar.open = close;
+                bar.high = close;
+                bar.low = close;
+                bar.close = close;
+            }
+            let report = run_research(&ctx, None);
+            let dd = report.evidence.iter().find(|e| e.field == "样本最大回撤").unwrap();
+            assert_eq!(dd.value, expected, "{closes:?}");
+            assert_eq!(dd.unit, "%");
+            let risk = report.stages.iter().find(|s| s.stage == "risk").unwrap();
+            assert!(risk.summary.contains(&format!("样本最大回撤 {expected}%")), "{closes:?}");
+        }
     }
 }
