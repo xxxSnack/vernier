@@ -1,10 +1,11 @@
 //! 系统设置：左侧分类导航 + 右侧表单（通用/外观/行情/数据/AI/API-MCP/通知/快捷键/隐私/关于）。
 
 use crate::icons::{icon, Icon};
-use crate::state::{VernierApp, ConfirmAction, ConfirmDialog};
+use crate::state::{VernierApp, ConfirmAction, ConfirmDialog, DshProbeStatus};
 use crate::widgets::*;
 use gpui::prelude::*;
 use gpui::{div, px, rgb, ClickEvent, Context, Div, FontWeight, IntoElement, SharedString, Stateful};
+use vernier_core::llm::LlmMode;
 use vernier_core::signal::Sensitivity;
 
 fn seg_row(t: crate::theme::Theme, label: &str, desc: impl Into<String>, control: impl IntoElement) -> Stateful<Div> {
@@ -38,7 +39,7 @@ impl VernierApp {
             (1, "外观", Icon::Sun, "主题 浅色 深色 跟随系统 涨跌配色 密度 字体 外观"),
             (2, "行情", Icon::Activity, "代理 行情 数据源 连接 健康 缓存"),
             (3, "数据", Icon::Database, "历史 数据库 sqlite 同步 K线 缓存 定时任务 调度"),
-            (4, "AI 模型", Icon::Sparkles, "deepseek api key 模型 连接 测试 明文"),
+            (4, "AI 模型", Icon::Sparkles, "deepseek api key 密钥 模型 连接 测试 明文 dsh 套餐 思考等级 模型列表"),
             (5, "API / MCP", Icon::Zap, "api mcp 端口 端点 本地服务"),
             (6, "通知", Icon::Bell, "预警 通知 提醒 价格 涨跌幅 量比 信号"),
             (7, "快捷键", Icon::Keyboard, "快捷键 键盘 搜索 ctrl k 数字 切页"),
@@ -104,9 +105,11 @@ impl VernierApp {
             ("数据", "同步全市场历史 K 线", 3),
             ("数据", "SQLite 行情数据库", 3),
             ("数据", "历史库覆盖与更新时间", 3),
-            ("AI 模型", "DeepSeek API Key", 4),
-            ("AI 模型", "Base URL / 模型 / 代理", 4),
-            ("AI 模型", "测试 DeepSeek 连接", 4),
+            ("AI 模型", "API 直连 / DSH 套餐切换", 4),
+            ("AI 模型", "API 密钥 / 接口地址 / 模型 / 代理", 4),
+            ("AI 模型", "DSH 可执行路径与手动刷新模型", 4),
+            ("AI 模型", "模型允许开关 / 当前模型 / 思考等级", 4),
+            ("AI 模型", "测试连接与耗时", 4),
             ("AI 模型", "API Key 明文存储提示", 4),
             ("API / MCP", "本地 API 端口", 5),
             ("API / MCP", "REST 端点", 5),
@@ -206,7 +209,10 @@ impl VernierApp {
                         .child(kv(t, "当前主题", theme_now.to_string(), None)))
                     .child(card(t).flex_1().min_w(px(230.))
                         .child(section_header(t, "当前配置", None))
-                        .child(kv(t, "AI 模型", if self.settings.llm_with_proxy().is_ready() { format!("{} · 已配置", self.settings.llm.model) } else { "未配置".into() }, Some(if self.settings.llm_with_proxy().is_ready() { t.good } else { t.warn })))
+                        .child(kv(t, "AI 模型", {
+                            let l = self.settings.llm_with_proxy();
+                            if l.is_ready() { format!("{} · {} · {} 已就绪", l.mode.label(), l.short_label(), l.model_label()) } else { format!("{} · 未就绪", l.mode.label()) }
+                        }, Some(if self.settings.llm_with_proxy().is_ready() { t.good } else { t.warn })))
                         .child(kv(t, "通知提醒", if self.settings.notifications_enabled { "已开启".into() } else { "已关闭".into() }, Some(if self.settings.notifications_enabled { t.good } else { t.muted })))
                         .child(kv(t, "自动刷新", if self.settings.refresh_secs == 0 { "手动刷新".into() } else { format!("每 {} 秒", self.settings.refresh_secs) }, None))
                         .child(kv(t, "模拟盘初始资金", format!("{:.0} 元", self.settings.initial_cash), None)))
@@ -413,41 +419,7 @@ impl VernierApp {
                     .child(seg_row(t, "数据目录", vernier_core::config::data_dir().to_string_lossy().to_string(), tag(t, "VERNIER_HOME", t.muted)))));
             }
             4 => {
-                let llm = self.settings.llm_with_proxy();
-                let provider_label = vernier_core::llm::presets().iter().find(|p| p.id == llm.provider).map(|p| p.label).unwrap_or("自定义");
-                let mut preset_row = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap().w_full()
-                    .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("服务商"));
-                for p in vernier_core::llm::presets() {
-                    let id = p.id;
-                    let label = p.label;
-                    let active = llm.provider == id;
-                    preset_row = preset_row.child(chip_btn(t, format!("set-llm-preset-{id}"), label, active).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.apply_llm_preset(id, cx))));
-                }
-                let llm_card = card(t)
-                    .child(div().flex().flex_row().items_center().justify_between().w_full()
-                        .child(div().flex().flex_row().items_center().gap(px(7.))
-                            .child(icon(t, Icon::Sparkles, 15.0, t.accent))
-                            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(format!("AI 模型 · {provider_label}"))))
-                        .child(div().flex().flex_row().items_center().gap(px(6.))
-                            .child(tag(t, if llm.is_ready() { "已配置" } else { "未配置" }, if llm.is_ready() { t.good } else { t.warn }))
-                            .child(btn_icon(t, "set-llm-test", Icon::Zap, if self.settings_state.testing_llm { "测试中…" } else { "测试连接" }, false, self.settings_state.testing_llm).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_llm(cx))))))
-                    .child(preset_row)
-                    .child(div().flex().flex_row().items_end().gap(px(8.)).flex_wrap().w_full()
-                        .child(field(t, "Base URL", self.llm_base_input.clone()))
-                        .child(div().flex().flex_row().items_end().gap(px(5.))
-                            .child(field(t, "API Key（本地明文保存）", self.llm_key_input.clone()))
-                            .child(chip_btn(t, "set-llm-key-toggle", if self.llm_key_input.read(cx).is_password() { "显示" } else { "隐藏" }, !self.llm_key_input.read(cx).is_password()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.llm_key_input.update(cx, |i, cx| i.toggle_password(cx));
-                                cx.notify();
-                            }))))
-                        .child(div().w(px(180.)).child(field(t, "模型", self.llm_model_input.clone())))
-                        .child(div().w(px(190.)).child(field(t, "备用模型（可选）", self.llm_fallback_input.clone())))
-                        .child(div().w(px(160.)).child(field(t, "代理", self.llm_proxy_input.clone())))
-                        .child(btn_icon(t, "set-llm-save", Icon::Check, "保存", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_llm(cx)))))
-                    .child(banner(t, "支持 OpenAI 兼容服务；主模型失败会按退避重试，再尝试备用模型。API Key 以明文保存在本机 settings.json，请勿分享 data 目录、设置导出 JSON 或截图中的 Key。", t.warn))
-                    .when_some(self.settings_state.llm_test_result.clone(), |d, r| d.child(banner(t, &format!("连接成功：{}", r), t.good)))
-                    .when_some(self.settings_state.llm_test_error.clone(), |d, e| d.child(banner(t, &format!("连接失败：{}", e), t.up)));
-                content = content.child(llm_card);
+                content = content.child(self.ai_model_settings(t, cx));
             }
             5 => {
                 let api = self.api_info.clone().or_else(|| self.store.local_api_info());
@@ -625,7 +597,7 @@ impl VernierApp {
                     .child(kv(t, "配置文件", format!("{}{}", data_path, "\\settings.json"), None))
                     .child(kv(t, "API Key 存储", "settings.json 明文保存（界面掩码显示），请勿分享 data 目录或导出文件".into(), Some(t.warn)))
                     .child(divider(t))
-                    .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child("除调用公开行情接口与 DeepSeek（仅在配置 Key 且启用 AI 功能时）外，数据不会离开本机；本地 API 仅监听 127.0.0.1 并需要 Bearer Token。"))
+                    .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child("除调用公开行情接口与所选 AI 后端（API 直连或 DSH 套餐，仅在模型就绪且启用 AI 功能时）外，数据不会离开本机；本地 API 仅监听 127.0.0.1 并需要 Bearer Token。"))
                     .child(div().flex().flex_row().gap(px(6.)).flex_wrap().w_full()
                         .child(btn_icon(t, "set-export-json", Icon::Download, "导出设置 JSON", false, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_settings_json(cx))))
                         .child(btn_icon(t, "set-import-json", Icon::Upload, "导入设置 JSON", false, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.choose_settings_import(cx))))
@@ -661,5 +633,243 @@ impl VernierApp {
             }
         }
         root.child(div().flex().flex_row().gap(px(12.)).items_start().w_full().child(nav_card).child(content))
+    }
+
+    fn ai_model_settings(&mut self, t: crate::theme::Theme, cx: &mut Context<Self>) -> Div {
+        let draft_mode = self.settings_state.draft_llm_mode;
+        let unsaved_mode = self.settings.llm.mode != draft_mode;
+        let mut mode_seg = seg_group(t);
+        mode_seg = mode_seg
+            .child(seg_btn(t, "set-llm-mode-api", "API 直连", draft_mode == LlmMode::Api).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_llm_draft_mode(LlmMode::Api, cx))))
+            .child(seg_btn(t, "set-llm-mode-dsh", "DSH 套餐", draft_mode == LlmMode::Dsh).on_click(cx.listener(|this, _, _, cx| this.set_llm_draft_mode(LlmMode::Dsh, cx))));
+
+        let switch_card = card(t)
+            .child(section_header(t, "模型接入方式", None)
+                .child(tag(t, format!("当前生效：{}", self.settings.llm.mode.label()), t.muted))
+                .when(unsaved_mode, |d| d.child(tag(t, "未保存", t.warn))))
+            .child(seg_row(t, "接入后端", "切换后点击「保存」写入本地设置，并对所有新调用（含多智能体、深度研究与本地 API）生效；未保存前不影响现有配置。两种后端严格隔离，DSH 失败不会回退到付费 API。", mode_seg));
+
+        let mode_panel = match draft_mode {
+            LlmMode::Api => self.api_direct_card(t, cx),
+            LlmMode::Dsh => self.dsh_subscription_card(t, cx),
+        };
+
+        div().flex().flex_col().gap(px(12.)).w_full().child(switch_card).child(mode_panel)
+    }
+
+    fn api_direct_card(&mut self, t: crate::theme::Theme, cx: &mut Context<Self>) -> Div {
+        let saved = self.settings.llm_with_proxy();
+        let api_saved_ready = saved.mode == LlmMode::Api && saved.is_ready();
+        let provider_label = vernier_core::llm::presets().iter().find(|p| p.id == saved.provider).map(|p| p.label).unwrap_or("自定义");
+        let mut preset_row = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap().w_full()
+            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("服务商"));
+        for p in vernier_core::llm::presets() {
+            let id = p.id;
+            let label = p.label;
+            let active = saved.provider == id;
+            preset_row = preset_row.child(chip_btn(t, format!("set-llm-preset-{id}"), label, active).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.apply_llm_preset(id, cx))));
+        }
+
+        let title = div()
+            .flex().flex_row().items_center().gap(px(7.))
+            .child(icon(t, Icon::Sparkles, 15.0, t.accent))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(format!("API 直连 · {provider_label}")));
+
+        let test_btn = btn_icon(t, "set-llm-test", Icon::Zap, if self.settings_state.testing_llm { "测试中…" } else { "测试连接" }, false, self.settings_state.testing_llm)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_llm(cx)));
+
+        let right = div()
+            .flex().flex_row().items_center().gap(px(6.))
+            .child(tag(t, if api_saved_ready { "已配置" } else { "未配置" }, if api_saved_ready { t.good } else { t.warn }))
+            .child(test_btn);
+
+        let header = div().flex().flex_row().items_center().justify_between().w_full().child(title).child(right);
+
+        let key_toggle = chip_btn(t, "set-llm-key-toggle", if self.llm_key_input.read(cx).is_password() { "显示" } else { "隐藏" }, !self.llm_key_input.read(cx).is_password())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.llm_key_input.update(cx, |i, cx| i.toggle_password(cx));
+                cx.notify();
+            }));
+        let key_group = div()
+            .flex().flex_row().items_end().gap(px(5.))
+            .child(field(t, "API Key（本地明文保存）", self.llm_key_input.clone()))
+            .child(key_toggle);
+
+        let save_btn = btn_icon(t, "set-llm-save", Icon::Check, "保存", true, false)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_llm(cx)));
+
+        card(t)
+            .child(header)
+            .child(preset_row)
+            .child(
+                div().flex().flex_row().items_end().gap(px(8.)).flex_wrap().w_full()
+                    .child(field(t, "Base URL", self.llm_base_input.clone()))
+                    .child(key_group)
+                    .child(div().w(px(180.)).child(field(t, "模型", self.llm_model_input.clone())))
+                    .child(div().w(px(190.)).child(field(t, "备用模型（可选）", self.llm_fallback_input.clone())))
+                    .child(div().w(px(160.)).child(field(t, "代理", self.llm_proxy_input.clone())))
+                    .child(save_btn),
+            )
+            .child(banner(t, "支持 OpenAI 兼容服务；主模型失败会按退避重试，再尝试备用模型；本地回环端点（127.0.0.1/localhost）无需 API Key。API Key 以明文保存在本机 settings.json，请勿分享 data 目录、设置导出 JSON 或截图中的 Key。", t.warn))
+            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("「服务商」预设按钮会立即应用并保存该服务商的 Base URL 与默认模型；其他字段修改后点击「保存」。不影响已保存的 DSH 配置。"))
+            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("「测试连接」使用当前输入发起一次真实请求（可能消耗 API 额度）并显示耗时。"))
+            .when_some(self.settings_state.llm_test_result.clone(), |d, r| d.child(banner(t, &format!("连接成功：{}", r), t.good)))
+            .when_some(self.settings_state.llm_test_error.clone(), |d, e| d.child(banner(t, &format!("连接失败：{}", e), t.up)))
+    }
+
+    fn dsh_subscription_card(&mut self, t: crate::theme::Theme, cx: &mut Context<Self>) -> Div {
+        let d = &self.settings_state.dsh_draft;
+        let total = d.models.len();
+        let allowed_count = d.models.iter().filter(|m| d.is_allowed(&m.provider, &m.model)).count();
+        let selected_ok = d.is_selection_valid();
+        let selected_key = (d.provider.clone(), d.model.clone());
+        let effort = d.reasoning_effort.clone();
+        let efforts: Vec<String> = d.selected_model().map(|m| m.supported_efforts.clone()).unwrap_or_default();
+
+        let (status_text, status_color) = match self.settings_state.dsh_probe_status {
+            DshProbeStatus::Idle => ("待获取".to_string(), t.muted),
+            DshProbeStatus::Discovering => ("获取中…".to_string(), t.accent),
+            DshProbeStatus::Ready => (format!("已获取 {} 个模型", total), t.good),
+            DshProbeStatus::Failed => ("获取失败".to_string(), t.up),
+        };
+        let discovering = self.settings_state.dsh_discovering;
+        let testing = self.settings_state.testing_llm;
+
+        let mut draft_for_cmp = d.clone();
+        draft_for_cmp.executable = self.llm_dsh_exec_input.read(cx).text();
+        draft_for_cmp.executable = draft_for_cmp.executable_path();
+        let dirty = self.settings.llm.mode != LlmMode::Dsh || draft_for_cmp != self.settings.llm.dsh;
+
+        let title = div()
+            .flex().flex_row().items_center().gap(px(7.))
+            .child(icon(t, Icon::Sparkles, 15.0, t.accent))
+            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("DSH 套餐"));
+
+        let refresh_btn = btn_icon(t, "set-dsh-refresh", Icon::Refresh, if discovering { "获取中…" } else { "刷新模型" }, false, discovering)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_dsh_discovery(cx)));
+        let test_btn = btn_icon(t, "set-dsh-test", Icon::Zap, if testing { "测试中…" } else { "测试连接" }, false, testing)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_llm(cx)));
+        let save_btn = btn_icon(t, "set-dsh-save", Icon::Check, "保存配置", true, false)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_llm(cx)));
+
+        let right = div()
+            .flex().flex_row().items_center().gap(px(6.)).flex_wrap()
+            .child(tag(t, status_text, status_color))
+            .child(if dirty { tag(t, "未保存", t.warn) } else { tag(t, "已保存", t.muted) })
+            .child(refresh_btn)
+            .child(test_btn)
+            .child(save_btn);
+
+        let header = div().flex().flex_row().items_center().justify_between().gap(px(8.)).flex_wrap().w_full().child(title).child(right);
+
+        let mut card_el = card(t)
+            .child(header)
+            .child(
+                div().flex().flex_row().items_end().gap(px(8.)).flex_wrap().w_full()
+                    .child(div().w(px(320.)).child(field(t, "DSH 程序路径（默认 dsh，留空自动使用 dsh）", self.llm_dsh_exec_input.clone())))
+                    .child(tag(t, format!("已允许 {} / 共 {} 个模型", allowed_count, total), if allowed_count > 0 { t.good } else { t.warn })),
+            )
+            .when_some(self.settings_state.dsh_probe_error.clone(), |d, e| {
+                d.child(banner(t, &format!("获取模型列表失败：{e}（已保留原模型列表与允许设置，可重试）"), t.up))
+            })
+            .when_some(self.settings_state.dsh_notice.clone(), |d, n| {
+                let color = if allowed_count == 0 { t.warn } else { t.accent };
+                d.child(banner(t, &n, color))
+            });
+
+        if total == 0 {
+            card_el = card_el.child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child("尚未获取模型列表：点击「刷新模型」手动探测。新发现模型默认停用，需要显式开启「允许」并点击「选择」设为当前模型；不会自动选择或切换。"));
+        } else if allowed_count == 0 {
+            card_el = card_el.child(banner(t, "所有模型当前均未允许（新模型默认停用）：请至少为一个模型开启「允许」，再点击该行的「选择」设为当前模型后才能保存/测试。", t.warn));
+        } else if selected_ok {
+            let effort_txt = if effort.is_empty() { "默认".to_string() } else { effort.clone() };
+            card_el = card_el.child(seg_row(t, "当前模型", format!("{}/{} · 思考等级 {}", selected_key.0, selected_key.1, effort_txt), tag(t, "当前", t.good)));
+        } else {
+            card_el = card_el.child(banner(t, "当前未选择有效模型（可能未允许、不在列表或思考等级不支持）；请在下方显式点击「选择」。保存时会清空无效选择，不会自动切换到其他模型。", t.warn));
+        }
+
+        if selected_ok {
+            let mut effort_row = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap();
+            if efforts.is_empty() {
+                effort_row = effort_row.child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("该模型使用默认思考等级，无需选择"));
+            } else {
+                for (ei, eff) in efforts.iter().enumerate() {
+                    let eff_val = eff.clone();
+                    effort_row = effort_row.child(chip_btn(t, eid(format!("dsh-eff-{ei}")), eff.clone(), &effort == eff).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.set_dsh_draft_effort(&eff_val, cx);
+                    })));
+                }
+            }
+            card_el = card_el.child(seg_row(t, "思考等级", "仅列出当前模型支持的等级；切换模型时按目标模型支持值规范化。", effort_row));
+        }
+
+        card_el = card_el.child(
+            div().flex().flex_row().items_center().justify_between().w_full()
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("模型列表"))
+                .child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("新模型默认停用；显式允许记录在模型暂时消失后仍保留")),
+        );
+
+        if total > 0 {
+            let mut list = div().id("dsh-model-scroll").flex().flex_col().gap(px(3.)).w_full().h(px(264.)).overflow_y_scroll().track_scroll(&self.dsh_models_scroll);
+            list = list.child(
+                div().flex().flex_row().items_center().gap(px(8.)).w_full().px(px(8.)).py(px(4.))
+                    .child(div().flex_1().min_w(px(0.)).text_size(px(10.5)).text_color(rgb(t.muted)).child("来源 / 模型"))
+                    .child(div().w(px(170.)).text_size(px(10.5)).text_color(rgb(t.muted)).child("思考等级选项"))
+                    .child(div().w(px(74.)).text_size(px(10.5)).text_color(rgb(t.muted)).child("允许"))
+                    .child(div().w(px(92.)).text_size(px(10.5)).text_color(rgb(t.muted)).child("当前")),
+            );
+
+            for (i, m) in d.models.iter().enumerate() {
+                let provider = m.provider.clone();
+                let model_name = m.model.clone();
+                let allowed = d.is_allowed(&provider, &model_name);
+                let is_selected = allowed && selected_key.0 == provider && selected_key.1 == model_name;
+                let eff_label = if m.supported_efforts.is_empty() { "—".to_string() } else { m.supported_efforts.join(" / ") };
+                let bg = if is_selected { t.accent_soft } else if i % 2 == 1 { t.row_alt } else { t.surface2 };
+
+                let sel_cell: Div = if allowed {
+                    let p2 = provider.clone();
+                    let m2 = model_name.clone();
+                    let btn = chip_btn(t, eid(format!("dsh-sel-{i}")), if is_selected { "当前" } else { "选择" }, is_selected)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_dsh_draft_model(&p2, &m2, cx);
+                        }));
+                    div().w(px(92.)).child(btn)
+                } else {
+                    div().w(px(92.)).child(div().text_size(px(11.)).text_color(rgb(t.faint)).child("—"))
+                };
+
+                let p_allow = provider.clone();
+                let m_allow = model_name.clone();
+                let allow_btn = chip_btn(t, eid(format!("dsh-allow-{i}")), if allowed { "已允许" } else { "已停用" }, allowed)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_dsh_model_allowed(&p_allow, &m_allow, cx);
+                    }));
+
+                let info_col = div()
+                    .flex_1().min_w(px(0.)).flex().flex_col().gap(px(1.))
+                    .child(div().text_size(px(12.)).font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(rgb(if allowed { t.text } else { t.faint })).child(format!("{provider}/{model_name}")))
+                    .child(div().text_size(px(10.)).text_color(rgb(t.faint)).child(format!("来源：{provider}")));
+
+                list = list.child(
+                    div().flex().flex_row().items_center().gap(px(8.)).w_full().px(px(8.)).py(px(6.)).rounded(px(6.)).bg(rgb(bg))
+                        .child(info_col)
+                        .child(div().w(px(170.)).text_size(px(11.)).text_color(rgb(t.muted)).child(eff_label))
+                        .child(div().w(px(74.)).child(allow_btn))
+                        .child(sel_cell),
+                );
+            }
+            card_el = card_el.child(list);
+
+            let missing_disables = d.allowed.iter().filter(|(_, v)| !**v).filter(|(k, _)| !d.models.iter().any(|m| m.key() == **k)).count();
+            if missing_disables > 0 {
+                card_el = card_el.child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(format!("已保留 {missing_disables} 条不在当前列表中的停用设置；对应模型重新出现时仍保持停用。")));
+            }
+        }
+
+        card_el
+            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(format!("当前生效：{}。「测试连接」会针对上方当前选择发起一次真实 DSH 请求，可能消耗套餐额度/配额；「保存配置」后对所有新调用生效，保存失败不会改变当前生效配置。", self.settings.llm.label())))
+            .when_some(self.settings_state.llm_test_result.clone(), |d, r| d.child(banner(t, &format!("连接成功：{}", r), t.good)))
+            .when_some(self.settings_state.llm_test_error.clone(), |d, e| d.child(banner(t, &format!("连接失败：{}", e), t.up)))
     }
 }

@@ -5,6 +5,7 @@ use crate::state::{VernierApp, ConfirmAction, ConfirmDialog, Page};
 use crate::widgets::*;
 use gpui::prelude::*;
 use gpui::{div, linear_color_stop, linear_gradient, px, rgb, ClickEvent, Context, Div, FontWeight};
+use vernier_core::llm::LlmMode;
 use vernier_core::util::pct;
 
 fn flow_step(t: crate::theme::Theme, idx: &str, title: &str, desc: &str) -> Div {
@@ -20,6 +21,7 @@ impl VernierApp {
         let t = self.theme();
         let mut root = div().flex().flex_col().gap(px(14.)).w_full();
         let llm = self.settings.llm_with_proxy();
+        let brand = llm.display_brand();
         let right = div().flex().flex_row().gap(px(6.))
             .child(btn(t, "ai-export", "导出对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_chat(cx))))
             .child(btn(t, "ai-clear", "清空对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_confirm(ConfirmDialog { title: "清空对话".into(), message: "将删除本地保存的全部 AI 对话记录，无法恢复。".into(), confirm_label: "清空".into(), danger: true, action: ConfirmAction::ClearChat }, cx))));
@@ -27,9 +29,9 @@ impl VernierApp {
         if !llm.is_ready() {
             root = root.child(div().flex().flex_row().items_center().justify_between().gap(px(8.)).w_full().px(px(13.)).py(px(9.)).rounded(px(9.)).bg(rgb(t.surface)).border_1().border_color(rgb(t.warn))
                 .child(div().flex().flex_col().gap(px(2.))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("尚未配置 DeepSeek API Key"))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(if llm.mode == LlmMode::Api { "尚未配置 DeepSeek API Key".to_string() } else { "DSH 套餐未配置可用模型（或尚未启用）".to_string() }))
                     .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("配置后可启用 AI 问答、问财选股与多智能体研究；不配置时仍可使用智能选股、回测、信号与复盘等规则功能。")))
-                .child(btn(t, "ai-go-settings", "去配置 DeepSeek", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.settings_state.tab = 4; this.navigate(Page::Settings, cx); }))));
+                .child(btn(t, "ai-go-settings", format!("去配置 {}", llm.short_label()), true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.settings_state.tab = 4; this.navigate(Page::Settings, cx); }))));
         }
 
         // 左：对话
@@ -42,9 +44,9 @@ impl VernierApp {
                             .bg(linear_gradient(135., linear_color_stop(rgb(t.accent), 0.), linear_color_stop(rgb(t.accent2), 1.)))
                             .text_color(rgb(0xFFFFFF)).text_size(px(19.)).child("✦"),
                     )
-                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("DeepSeek 投研助手"))
-                    .when(!llm.is_ready(), |d| d.child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child("配置 API Key 后即可提问个股、涨停与主线"))
-                        .child(btn_icon(t, "ai-empty-config", crate::icons::Icon::Sparkles, "配置 DeepSeek Key", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.settings_state.tab = 4; this.navigate(Page::Settings, cx); })))),
+                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(format!("{brand} 投研助手")))
+                    .when(!llm.is_ready(), |d| d.child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child(if llm.mode == LlmMode::Api { "配置 API Key 后即可提问个股、涨停与主线".to_string() } else { "在设置中显式允许并选择 DSH 模型后即可提问".to_string() }))
+                        .child(btn_icon(t, "ai-empty-config", crate::icons::Icon::Sparkles, if llm.mode == LlmMode::Api { "配置 DeepSeek Key" } else { "配置 DSH 模型" }, true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.settings_state.tab = 4; this.navigate(Page::Settings, cx); })))),
             );
         }
         let msg_len = self.ai.messages.len();
@@ -70,7 +72,7 @@ impl VernierApp {
                         .child(
                             div().flex().flex_col().gap(px(4.)).flex_1().min_w(px(0.))
                                 .child(div().flex().flex_row().items_center().gap(px(6.))
-                                    .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.accent_text)).child("DeepSeek"))
+                                    .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.accent_text)).child(brand.clone()))
                                     .child(div().text_size(px(9.5)).text_color(rgb(t.faint)).child(m.time.clone())))
                                 .child(div().w_full().p(px(10.)).rounded(px(10.)).bg(rgb(t.surface2)).border_1().border_color(rgb(t.border_soft))
                                     .text_size(px(12.)).line_height(px(19.)).text_color(rgb(t.text)).child(if m.content.is_empty() && self.ai.sending && is_last { "正在生成…".to_string() } else if self.ai.sending && is_last { format!("{}▍", m.content) } else { m.content.clone() })),
@@ -104,7 +106,7 @@ impl VernierApp {
             })));
         let chat_card = card(t).flex_1().min_w(px(560.)).min_h(px(560.))
             .child(section_header(t, "投研对话", None).child(div().flex().flex_row().items_center().gap(px(5.))
-                .child(tag(t, if llm.is_ready() { llm.model.clone() } else { "未配置 Key".into() }, if llm.is_ready() { t.accent } else { t.warn }))
+                .child(tag(t, if llm.is_ready() { llm.model_label() } else { if llm.mode == LlmMode::Api { "未配置 Key".into() } else { "DSH 未就绪".into() } }, if llm.is_ready() { t.accent } else { t.warn }))
                 .child(tag(t, format!("{} 条消息", self.ai.messages.len()), t.muted))))
             .child(div().flex().flex_col().gap(px(8.)).flex_1().min_h(px(230.))
                 .when(self.ai.messages.is_empty(), |d| d.justify_center())
@@ -140,7 +142,7 @@ impl VernierApp {
         }
         if self.ai.nl_running {
             let mut sk = div().flex().flex_col().gap(px(6.)).w_full().p(px(10.)).rounded(px(10.)).bg(rgb(t.surface2)).border_1().border_color(rgb(t.border_soft));
-            sk = sk.child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("正在用 DeepSeek 解析条件，随后抓取全市场快照并筛选（最长等待 25 秒）…"));
+            sk = sk.child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(format!("正在用 {brand} 解析条件，随后抓取全市场快照并筛选（最长等待 25 秒）…")));
             for w in [0.95_f32, 0.8, 0.65] {
                 sk = sk.child(div().h(px(9.)).w(gpui::relative(w)).rounded(px(99.)).bg(rgb(t.surface3)));
             }
@@ -203,7 +205,7 @@ impl VernierApp {
                 d.child(divider(t)).child(
                     div().flex().flex_col().gap(px(6.)).w_full()
                         .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.muted)).child("执行链路"))
-                        .child(flow_step(t, "01", "解析条件", "DeepSeek 把自然语言转换为策略、行业与阈值"))
+                        .child(flow_step(t, "01", "解析条件", &format!("{brand} 把自然语言转换为策略、行业与阈值")))
                         .child(flow_step(t, "02", "真实数据硬过滤", "全市场快照 → 9 因子评分 → 风险与集中度扣分"))
                         .child(flow_step(t, "03", "输出与复核", "最多 12 只候选，可点击进入个股 K 线与决策页")),
                 )
@@ -240,7 +242,7 @@ impl VernierApp {
         let char_count: usize = self.ai.messages.iter().map(|m| m.content.chars().count()).sum();
         let info_card = card(t)
             .child(section_header(t, "投研上下文", None).child(div().flex().flex_row().items_center().gap(px(5.))
-                .child(tag(t, &llm.model, if llm.is_ready() { t.accent } else { t.warn }))
+                .child(tag(t, llm.model_label(), if llm.is_ready() { t.accent } else { t.warn }))
                 .child(chip_btn(t, "ai-info-settings", "模型设置", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.settings_state.tab = 4;
                     this.navigate(Page::Settings, cx);

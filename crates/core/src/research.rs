@@ -366,6 +366,8 @@ pub fn run_research(ctx: &StockContext, llm: Option<&LlmConfig>) -> ResearchRepo
     let mut llm_summary: Option<String> = None;
     let mut llm_stage_ok = 0usize;
     let mut llm_errors: Vec<String> = Vec::new();
+    let llm_brand = llm.map(|c| c.short_label()).unwrap_or("LLM");
+    let llm_engine = llm.map(|c| c.engine_label()).unwrap_or_else(|| "LLM".into());
     if let Some(cfg) = llm.filter(|c| c.is_ready()) {
         let stage_prompts: Vec<(usize, String)> = stages
             .iter()
@@ -399,7 +401,7 @@ pub fn run_research(ctx: &StockContext, llm: Option<&LlmConfig>) -> ResearchRepo
         for (i, res) in results {
             match res {
                 Ok(t) if !t.trim().is_empty() => {
-                    stages[i].summary = format!("{}（DeepSeek 摘要）", t.trim());
+                    stages[i].summary = format!("{}（{} 摘要）", t.trim(), llm_brand);
                     llm_stage_ok += 1;
                 }
                 Ok(_) => llm_errors.push(format!("{} 摘要为空", stages[i].title)),
@@ -425,13 +427,13 @@ pub fn run_research(ctx: &StockContext, llm: Option<&LlmConfig>) -> ResearchRepo
         "- 生成时间：{}\n- 数据源：{}{}\n- 证据台账：{} 条；计算记录：{} 条；冲突/缺口：{} 条\n- 评级：{}（情绪分 {:.1}）\n\n",
         led.fetched_at,
         q.source,
-        if llm_stage_ok > 0 || llm_summary.is_some() { " + 东方财富F10/资金流/龙虎榜/研报/新闻 + DeepSeek V4 Flash" } else { " + 东方财富F10/资金流/龙虎榜/研报/公告" },
+        if llm_stage_ok > 0 || llm_summary.is_some() { format!(" + 东方财富F10/资金流/龙虎榜/研报/新闻 + {llm_engine}") } else { " + 东方财富F10/资金流/龙虎榜/研报/公告".into() },
         led.evidence.len(), led.calcs.len(), led.conflicts.len(), rating, score
     ));
     md.push_str("## 结论摘要\n\n");
     md.push_str(&format!("{} {}\n\n", ctx.dashboard.one_sentence, gate_note));
     if let Some(t) = &llm_summary {
-        md.push_str(&format!("**综合判断（DeepSeek V4 Flash）**：{}\n\n", t));
+        md.push_str(&format!("**综合判断（{llm_engine}）**：{}\n\n", t));
     }
     md.push_str("## 阶段结论\n\n");
     for st in &stages {
@@ -493,7 +495,7 @@ pub fn run_research(ctx: &StockContext, llm: Option<&LlmConfig>) -> ResearchRepo
         format!(
             "已生成《{}（{}）深度研究报告》：评级 {}，证据 {} 条、计算 {} 条、冲突/缺口 {} 条；{}；报告编号 {}。",
             q.symbol, name, rating, led.evidence.len(), led.calcs.len(), led.conflicts.len(),
-            if mode_llm { format!("DeepSeek 阶段摘要 {}/6", llm_stage_ok) } else { "规则摘要".into() },
+            if mode_llm { format!("{llm_brand} 阶段摘要 {}/6", llm_stage_ok) } else { "规则摘要".into() },
             report_id
         ),
         all_ev,
@@ -510,7 +512,7 @@ pub fn run_research(ctx: &StockContext, llm: Option<&LlmConfig>) -> ResearchRepo
         symbol: q.symbol.clone(),
         name,
         created_at: led.fetched_at.clone(),
-        mode: if mode_llm { "DeepSeek V4 Flash 分阶段摘要 + 可复算证据链".into() } else { "真实数据可复算证据链（规则摘要）".into() },
+        mode: if mode_llm { format!("{llm_engine} 分阶段摘要 + 可复算证据链") } else { "真实数据可复算证据链（规则摘要）".into() },
         stages,
         evidence: led.evidence,
         calcs: led.calcs,

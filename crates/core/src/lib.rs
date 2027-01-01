@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod config;
 pub mod db;
 pub mod decision;
+pub mod dsh;
 pub mod domain;
 pub mod factor_eval;
 pub mod factor_lab;

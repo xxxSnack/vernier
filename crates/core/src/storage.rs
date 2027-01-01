@@ -66,18 +66,25 @@ impl Store {
     }
 
     fn write<T: Serialize + ?Sized>(&self, name: &str, value: &T) {
-        let path = self.path(name);
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(text) = serde_json::to_string_pretty(value) {
-            if fs::write(&tmp, text).is_ok() && fs::rename(&tmp, &path).is_err() {
-                let _ = fs::remove_file(&path);
-                let _ = fs::rename(&tmp, &path);
-            }
-        }
+        let _ = self.write_checked(name, value);
     }
 
-    pub fn settings(&self) -> Settings {
-        let mut s: Settings = self.read("settings.json");
+    fn write_checked<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> Result<(), String> {
+        let path = self.path(name);
+        let tmp = path.with_extension("json.tmp");
+        let text = serde_json::to_string_pretty(value).map_err(|e| format!("序列化 {name} 失败：{e}"))?;
+        if let Err(e) = fs::write(&tmp, text) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("写入 {} 失败：{e}", tmp.display()));
+        }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("替换 {} 失败：{e}", path.display()));
+        }
+        Ok(())
+    }
+
+    fn normalize_settings(s: &mut Settings) {
         if s.watchlist.is_empty() {
             s.watchlist = Settings::default().watchlist;
         }
@@ -87,14 +94,65 @@ impl Store {
         if s.api_port == 0 {
             s.api_port = 32170;
         }
-        if s.llm.model.is_empty() {
-            s.llm = crate::llm::LlmConfig::default();
-        }
+        // 仅补齐空白直连默认字段并规范化 DSH，绝不因空 model 重置整个 llm 或改变 mode。
+        s.llm.normalize();
+    }
+
+    fn corrupt_settings() -> Settings {
+        // 损坏的配置文件不得静默回落为 API 模式（否则可能意外走付费接口并吸收环境变量 Key）。
+        // 以未配置的 DSH 模式安全停用 AI，等待用户在界面中明确重新配置/导入。
+        let mut s = Settings::default();
+        s.llm.mode = crate::llm::LlmMode::Dsh;
+        s.llm.dsh = crate::llm::DshConfig::default();
+        s.llm.enabled = true;
         s
+    }
+
+    /// 读取设置，并返回 `(settings, allow_env_api_key, corrupt)`：
+    /// - `allow_env_api_key` 仅正常保存且显式 API 模式、模型非空时允许；
+    /// - 配置文件存在但解析失败时返回安全的未配置 DSH 模式、禁止吸收环境 Key，并标记 `corrupt=true`。
+    pub fn settings_with_env_policy(&self) -> (Settings, bool, bool) {
+        let path = self.path("settings.json");
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut s = Settings::default();
+                Self::normalize_settings(&mut s);
+                return (s, true, false);
+            }
+            Err(_) => return (Self::corrupt_settings(), false, true),
+        };
+        let raw: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return (Self::corrupt_settings(), false, true),
+        };
+        let mut s: Settings = match serde_json::from_value(raw.clone()) {
+            Ok(s) => s,
+            Err(_) => return (Self::corrupt_settings(), false, true),
+        };
+        let raw_mode = raw.pointer("/llm/mode").and_then(|v| v.as_str()).unwrap_or("api");
+        let empty_api_model = raw
+            .pointer("/llm/model")
+            .and_then(|v| v.as_str())
+            .map(|m| m.trim().is_empty())
+            .unwrap_or(false);
+        Self::normalize_settings(&mut s);
+        let allow_env = raw_mode.eq_ignore_ascii_case("api")
+            && !empty_api_model
+            && s.llm.mode == crate::llm::LlmMode::Api;
+        (s, allow_env, false)
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings_with_env_policy().0
     }
 
     pub fn save_settings(&self, settings: &Settings) {
         self.write("settings.json", settings);
+    }
+
+    pub fn try_save_settings(&self, settings: &Settings) -> Result<(), String> {
+        self.write_checked("settings.json", settings)
     }
 
     pub fn ledger(&self, default_cash: f64) -> LedgerData {

@@ -17,6 +17,7 @@ use vernier_core::domain::*;
 use vernier_core::factor_lab::{self, FactorRow};
 use vernier_core::indicators::sma;
 use vernier_core::journal::create_entry;
+use vernier_core::llm::{LlmConfig, LlmMode};
 use vernier_core::providers::cache;
 use vernier_core::providers::service::MarketService;
 use vernier_core::review::{create_verification, ReviewSnapshot};
@@ -78,9 +79,10 @@ impl VernierApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let root = data_dir();
         let store = Arc::new(Store::new(&root));
-        let mut settings = store.settings();
-        // 环境变量 DEEPSEEK_API_KEY 可提供初始 Key（不写入源码）；优先保留本地已保存 Key。
-        if settings.llm.api_key.trim().is_empty() {
+        let (mut settings, allow_env_key, corrupt_settings) = store.settings_with_env_policy();
+        // 环境变量 DEEPSEEK_API_KEY 仅补充“正常配置且显式 API 模式、模型非空、Key 为空”的初始 Key；
+        // 损坏配置、DSH 模式、空 API 模型均不吸收环境变量，也不会静默切回 API。
+        if allow_env_key && settings.llm.mode == LlmMode::Api && settings.llm.api_key.trim().is_empty() {
             if let Ok(key) = std::env::var("DEEPSEEK_API_KEY") {
                 if !key.trim().is_empty() {
                     settings.llm.api_key = key.trim().to_string();
@@ -129,6 +131,7 @@ impl VernierApp {
         let llm_model_input = make_input(cx, "模型名（deepseek-flash）", &settings.llm.model, false);
         let llm_fallback_input = make_input(cx, "备用模型（可选，主模型失败后自动重试）", &settings.llm.fallback_model, false);
         let llm_proxy_input = make_input(cx, "LLM 代理（可留空）", &settings.llm.proxy, false);
+        let llm_dsh_exec_input = make_input(cx, "dsh（默认命令或本地可执行文件路径）", &settings.llm.dsh.executable, false);
         let proxy_input = make_input(cx, "HTTP 代理（如 http://127.0.0.1:7890，留空直连）", &settings.proxy, false);
         let webhook_url_input = make_input(cx, "Webhook URL（飞书 / 企业微信 / 钉钉 / 自定义）", &settings.webhook_url, false);
         let refresh_input = make_input(cx, "自动刷新秒数（0=关闭）", &settings.refresh_secs.to_string(), false);
@@ -154,6 +157,14 @@ impl VernierApp {
         signal_state.events = store.alert_events();
 
         let schedules_init = store.schedules();
+        let dsh_probe_status = if settings.llm.dsh.models.is_empty() { DshProbeStatus::Idle } else { DshProbeStatus::Ready };
+        let settings_state = SettingsState {
+            schedules: schedules_init,
+            draft_llm_mode: settings.llm.mode,
+            dsh_draft: settings.llm.dsh.clone(),
+            dsh_probe_status,
+            ..Default::default()
+        };
         let mut app = Self {
             store,
             svc,
@@ -185,7 +196,7 @@ impl VernierApp {
             portfolio: PortfolioState { ledger, ..Default::default() },
             news: NewsState { report_kind: "industry".into(), ..Default::default() },
             ai: AiState { messages: chat, ..Default::default() },
-            settings_state: SettingsState { schedules: schedules_init, ..Default::default() },
+            settings_state,
             tick_seconds: 0,
             source_statuses: Vec::new(),
             history_status,
@@ -206,6 +217,8 @@ impl VernierApp {
             llm_model_input,
             llm_fallback_input,
             llm_proxy_input,
+            llm_dsh_exec_input,
+            dsh_models_scroll: gpui::ScrollHandle::new(),
             proxy_input,
             webhook_url_input,
             refresh_input,
@@ -232,6 +245,9 @@ impl VernierApp {
             scroll_handle: gpui::ScrollHandle::new(),
             schedule_running: HashSet::new(),
         };
+        if corrupt_settings {
+            app.toast = Some("settings.json 解析失败：已安全停用 AI（DSH 未配置模式，不复用环境 Key）；请在设置中重新配置或导入设置".into());
+        }
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&app.search_input, |this, _, ev: &InputEvent, cx| match ev {
             InputEvent::Submit => this.on_search(cx),
@@ -246,6 +262,28 @@ impl VernierApp {
         subs.push(cx.subscribe(&app.factor_input, |this, _, ev: &InputEvent, cx| if matches!(ev, InputEvent::Submit) { this.load_factors(cx) }));
         subs.push(cx.subscribe(&app.strategy_input, |this, _, ev: &InputEvent, cx| if matches!(ev, InputEvent::Submit) { this.run_backtest(cx) }));
         subs.push(cx.observe(&app.settings_search_input, |_this, _, cx| cx.notify()));
+        for input in [&app.llm_base_input, &app.llm_key_input, &app.llm_model_input, &app.llm_fallback_input, &app.llm_proxy_input] {
+            subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Changed) {
+                    this.invalidate_llm_test_state();
+                    cx.notify();
+                }
+            }));
+        }
+        subs.push(cx.subscribe(&app.llm_dsh_exec_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Changed) {
+                // 文本变更使旧探测与测试结果失效；仅光标/焦点变化不会触发。
+                this.settings_state.dsh_discover_seq = this.settings_state.dsh_discover_seq.wrapping_add(1);
+                this.settings_state.dsh_discovering = false;
+                this.settings_state.dsh_probe_status = DshProbeStatus::Idle;
+                this.settings_state.dsh_probe_error = None;
+                this.invalidate_llm_test_state();
+                cx.notify();
+            }
+        }));
+        subs.push(cx.on_app_quit(|_this, _cx| async move {
+            let _ = vernier_core::dsh::shutdown();
+        }));
         subs.push(cx.observe(&app.screen_pe_max_input, |_this, _, cx| cx.notify()));
         subs.push(cx.observe(&app.screen_cap_min_input, |_this, _, cx| cx.notify()));
         subs.push(cx.observe(&app.screen_chg_min_input, |_this, _, cx| cx.notify()));
@@ -896,7 +934,7 @@ impl VernierApp {
             return;
         }
         if !self.settings.llm_with_proxy().is_ready() {
-            self.ai.nl_error = Some("未配置 DeepSeek API Key：请到「系统设置 → DeepSeek」填写后再使用问财选股；也可先用「智能选股」的 12 个规则策略。".into());
+            self.ai.nl_error = Some(format!("{}；也可先用「智能选股」的 12 个规则策略。", self.settings.llm_with_proxy().not_ready_error()));
             cx.notify();
             return;
         }
@@ -1861,7 +1899,7 @@ impl VernierApp {
             return;
         }
         if !self.settings.llm_with_proxy().is_ready() {
-            self.ai.error = Some("未配置 DeepSeek API Key：请到「系统设置 → AI 模型」填写后再使用 AI 问答。".into());
+            self.ai.error = Some(self.settings.llm_with_proxy().not_ready_error());
             cx.notify();
             return;
         }
@@ -1996,7 +2034,7 @@ impl VernierApp {
         let file = dir.join(format!("vernier-chat-{}.md", now_ts()));
         let mut md = String::from("# Vernier·微尔 AI 投研对话导出\n\n");
         for m in &self.ai.messages {
-            let who = if m.role == "user" { "用户" } else { "Vernier / DeepSeek" };
+            let who = if m.role == "user" { "用户".to_string() } else { format!("Vernier / {}", self.settings.llm_with_proxy().display_brand()) };
             md.push_str(&format!("## {} · {}\n\n{}\n\n", who, m.time, m.content));
         }
         match std::fs::write(&file, md) {
@@ -2148,9 +2186,36 @@ impl VernierApp {
         }
     }
 
-    fn apply_settings_snapshot(&mut self, settings: Settings, cx: &mut Context<Self>) {
+    fn apply_settings_snapshot(&mut self, mut settings: Settings, cx: &mut Context<Self>) -> bool {
+        // 导入/恢复快照时保留本机已信任的 DSH 可执行路径，绝不因导入文件指定路径而启动程序。
+        let input_exec = self.llm_dsh_exec_input.read(cx).text();
+        let trusted_exec = if input_exec.trim().is_empty() {
+            self.settings.llm.dsh.executable_path()
+        } else {
+            input_exec
+        };
+        settings.llm.dsh.executable = trusted_exec;
+        settings.llm.normalize();
+        if let Err(e) = self.store.try_save_settings(&settings) {
+            self.set_toast(format!("设置保存失败：{e}"), cx);
+            cx.notify();
+            return false;
+        }
+        let old_mode = self.settings.llm.mode;
+        let old_dsh = self.settings.llm.dsh.clone();
         self.settings = settings;
-        self.store.save_settings(&self.settings);
+        self.settings_state.draft_llm_mode = self.settings.llm.mode;
+        self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
+        self.settings_state.dsh_discover_seq = self.settings_state.dsh_discover_seq.wrapping_add(1);
+        self.settings_state.dsh_discovering = false;
+        self.settings_state.dsh_probe_status = if self.settings.llm.dsh.models.is_empty() { DshProbeStatus::Idle } else { DshProbeStatus::Ready };
+        self.settings_state.dsh_probe_error = None;
+        self.settings_state.dsh_notice = None;
+        self.invalidate_llm_test_state();
+        self.llm_dsh_exec_input.update(cx, |i, cx| i.set_text(self.settings.llm.dsh.executable.clone(), cx));
+        if old_mode != self.settings.llm.mode || old_dsh != self.settings.llm.dsh {
+            let _ = vernier_core::dsh::invalidate();
+        }
         self.proxy_input.update(cx, |i, cx| i.set_text(self.settings.proxy.clone(), cx));
         self.refresh_input.update(cx, |i, cx| i.set_text(self.settings.refresh_secs.to_string(), cx));
         self.history_days_input.update(cx, |i, cx| i.set_text(self.settings.history_days.to_string(), cx));
@@ -2176,6 +2241,9 @@ impl VernierApp {
         self.dash = DashboardState::default();
         self.apply_theme(cx);
         self.refresh_dashboard(cx);
+        // 导入/重置本身不触发 DSH 自动探测或程序执行。
+        cx.notify();
+        true
     }
 
     pub fn choose_settings_import(&mut self, cx: &mut Context<Self>) {
@@ -2194,8 +2262,9 @@ impl VernierApp {
                     };
                     match std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Settings>(&s).ok()) {
                         Some(settings) => {
-                            this.apply_settings_snapshot(settings, cx);
-                            this.set_toast(format!("已导入设置：{}", path.display()), cx);
+                            if this.apply_settings_snapshot(settings, cx) {
+                                this.set_toast(format!("已导入设置：{}", path.display()), cx);
+                            }
                         }
                         None => this.set_toast("导入失败：不是有效的 Vernier settings.json", cx),
                     }
@@ -2209,8 +2278,9 @@ impl VernierApp {
     }
 
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
-        self.apply_settings_snapshot(Settings::default(), cx);
-        self.set_toast("已恢复默认设置", cx);
+        if self.apply_settings_snapshot(Settings::default(), cx) {
+            self.set_toast("已恢复默认设置", cx);
+        }
     }
 
     pub fn check_update(&mut self, cx: &mut Context<Self>) {
@@ -2377,47 +2447,87 @@ impl VernierApp {
     }
 
     pub fn save_llm(&mut self, cx: &mut Context<Self>) {
-        let base = self.llm_base_input.read(cx).text();
-        let key = self.llm_key_input.read(cx).text();
-        let model = self.llm_model_input.read(cx).text();
-        let fallback = self.llm_fallback_input.read(cx).text();
-        let proxy = self.llm_proxy_input.read(cx).text();
-        self.settings.llm.base_url = if base.is_empty() { "https://api.deepseek.com".into() } else { base };
-        self.settings.llm.api_key = key;
-        self.settings.llm.model = if model.is_empty() { "deepseek-flash".into() } else { model };
-        self.settings.llm.fallback_model = fallback.trim().to_string();
-        self.settings.llm.proxy = proxy;
-        self.settings.llm.provider = vernier_core::llm::presets()
-            .iter()
-            .find(|p| p.base_url == self.settings.llm.base_url.trim())
-            .map(|p| p.id.to_string())
-            .unwrap_or_else(|| "custom".into());
-        self.settings.llm.enabled = !self.settings.llm.api_key.trim().is_empty()
-            || self.settings.llm.base_url.contains("127.0.0.1")
-            || self.settings.llm.base_url.contains("localhost");
-        self.store.save_settings(&self.settings);
+        // 先在候选副本上修改并成功落盘，再替换生效配置；失败时不改动当前生效设置。
+        let mut next = self.settings.clone();
+        let old_mode = next.llm.mode;
+        let old_dsh = next.llm.dsh.clone();
+        let draft_mode = self.settings_state.draft_llm_mode;
+        next.llm.proxy = self.llm_proxy_input.read(cx).text().trim().to_string();
+        match draft_mode {
+            LlmMode::Api => {
+                // 仅更新直连配置，保留 DSH 配置原样（含模型目录、允许名单与思考等级）。
+                let base = self.llm_base_input.read(cx).text();
+                let key = self.llm_key_input.read(cx).text();
+                let model = self.llm_model_input.read(cx).text();
+                let fallback = self.llm_fallback_input.read(cx).text();
+                next.llm.base_url = if base.trim().is_empty() { "https://api.deepseek.com".into() } else { base.trim().to_string() };
+                next.llm.api_key = key.trim().to_string();
+                next.llm.model = if model.trim().is_empty() { "deepseek-flash".into() } else { model.trim().to_string() };
+                next.llm.fallback_model = fallback.trim().to_string();
+                next.llm.provider = vernier_core::llm::presets()
+                    .iter()
+                    .find(|p| p.base_url == next.llm.base_url.trim())
+                    .map(|p| p.id.to_string())
+                    .unwrap_or_else(|| "custom".into());
+                next.llm.enabled = !next.llm.api_key.is_empty() || next.llm.is_local_endpoint();
+                next.llm.mode = LlmMode::Api;
+            }
+            LlmMode::Dsh => {
+                // 更新 DSH 草稿（含模型目录、允许名单与思考等级）与可执行路径，保留 API Key / Base URL / 模型 / 备用模型原样。
+                let mut dsh = self.settings_state.dsh_draft.clone();
+                dsh.executable = self.llm_dsh_exec_input.read(cx).text();
+                dsh.normalize_executable();
+                dsh.reconcile_selection();
+                next.llm.dsh = dsh;
+                next.llm.mode = LlmMode::Dsh;
+                next.llm.enabled = true;
+            }
+        }
+        if let Err(e) = self.store.try_save_settings(&next) {
+            self.set_toast(format!("保存 {} 配置失败：{e}", draft_mode.label()), cx);
+            cx.notify();
+            return;
+        }
+        self.settings = next;
+        self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
+        if old_mode != self.settings.llm.mode || old_dsh != self.settings.llm.dsh {
+            let _ = vernier_core::dsh::invalidate();
+        }
         let ready = self.settings.llm_with_proxy().is_ready();
         self.agents.use_llm = ready;
         self.research.use_llm = ready;
-        self.settings_state.llm_test_result = None;
-        self.settings_state.llm_test_error = None;
-        self.set_toast(format!("AI 模型配置已保存：{}", self.settings.llm.label()), cx);
+        self.invalidate_llm_test_state();
+        let msg = format!("{} 配置已保存：{}", self.settings.llm.mode.label(), self.settings.llm.label());
+        self.set_toast(msg, cx);
     }
 
     pub fn apply_llm_preset(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.settings.llm.apply_preset(id) {
+        let mut next = self.settings.clone();
+        if !next.llm.apply_preset(id) {
             return;
         }
-        let cfg = self.settings.llm.clone();
-        self.settings.llm.enabled = true;
+        let old_mode = next.llm.mode;
+        let old_dsh = next.llm.dsh.clone();
+        next.llm.mode = LlmMode::Api;
+        next.llm.enabled = true;
+        if let Err(e) = self.store.try_save_settings(&next) {
+            self.set_toast(format!("保存预设失败：{e}"), cx);
+            cx.notify();
+            return;
+        }
+        let cfg = next.llm.clone();
+        self.settings = next;
+        self.settings_state.draft_llm_mode = LlmMode::Api;
+        self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
         self.llm_base_input.update(cx, |i, cx| i.set_text(cfg.base_url.clone(), cx));
         self.llm_model_input.update(cx, |i, cx| i.set_text(cfg.model.clone(), cx));
-        self.store.save_settings(&self.settings);
+        if old_mode != self.settings.llm.mode || old_dsh != self.settings.llm.dsh {
+            let _ = vernier_core::dsh::invalidate();
+        }
         let ready = self.settings.llm_with_proxy().is_ready();
         self.agents.use_llm = ready;
         self.research.use_llm = ready;
-        self.settings_state.llm_test_result = None;
-        self.settings_state.llm_test_error = None;
+        self.invalidate_llm_test_state();
         self.set_toast(format!("已切换到 {} 预设：{}", cfg.provider, cfg.model), cx);
     }
 
@@ -2482,15 +2592,61 @@ impl VernierApp {
         if self.settings_state.testing_llm {
             return;
         }
+        // 测试当前界面候选配置（允许未保存的直连输入或 DSH 草稿），不修改已保存配置。
+        let mut candidate: LlmConfig = self.settings.llm_with_proxy();
+        candidate.mode = self.settings_state.draft_llm_mode;
+        candidate.enabled = true;
+        match candidate.mode {
+            LlmMode::Api => {
+                let base = self.llm_base_input.read(cx).text();
+                let key = self.llm_key_input.read(cx).text();
+                let model = self.llm_model_input.read(cx).text();
+                let fallback = self.llm_fallback_input.read(cx).text();
+                let proxy = self.llm_proxy_input.read(cx).text();
+                candidate.base_url = if base.trim().is_empty() { "https://api.deepseek.com".into() } else { base.trim().to_string() };
+                candidate.api_key = key.trim().to_string();
+                candidate.model = if model.trim().is_empty() { "deepseek-flash".into() } else { model.trim().to_string() };
+                candidate.fallback_model = fallback.trim().to_string();
+                candidate.proxy = if proxy.trim().is_empty() { self.settings.proxy.trim().to_string() } else { proxy.trim().to_string() };
+                candidate.provider = vernier_core::llm::presets()
+                    .iter()
+                    .find(|p| p.base_url == candidate.base_url.trim())
+                    .map(|p| p.id.to_string())
+                    .unwrap_or_else(|| "custom".into());
+                if !candidate.is_ready() {
+                    self.settings_state.llm_test_error = Some("请先填写 API Key 与模型后再测试连接（本地端点无需 Key）".into());
+                    self.settings_state.llm_test_result = None;
+                    cx.notify();
+                    return;
+                }
+            }
+            LlmMode::Dsh => {
+                let mut dsh = self.settings_state.dsh_draft.clone();
+                dsh.executable = self.llm_dsh_exec_input.read(cx).text();
+                dsh.normalize_executable();
+                dsh.reconcile_selection();
+                candidate.dsh = dsh;
+                if !candidate.dsh.is_selection_valid() {
+                    self.settings_state.llm_test_error = Some(candidate.not_ready_error());
+                    self.settings_state.llm_test_result = None;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let seq = self.settings_state.dsh_test_seq.wrapping_add(1);
+        self.settings_state.dsh_test_seq = seq;
         self.settings_state.testing_llm = true;
         self.settings_state.llm_test_result = None;
         self.settings_state.llm_test_error = None;
         cx.notify();
-        let settings = self.settings.clone();
-        let task = cx.background_spawn(async move { ai::test_llm(&settings) });
+        let task = cx.background_spawn(async move { candidate.test_connection() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.settings_state.dsh_test_seq != seq {
+                    return;
+                }
                 match res {
                     Ok(s) => this.settings_state.llm_test_result = Some(s),
                     Err(e) => this.settings_state.llm_test_error = Some(e),
@@ -2500,6 +2656,134 @@ impl VernierApp {
             });
         })
         .detach();
+    }
+
+    pub fn invalidate_llm_test_state(&mut self) {
+        self.settings_state.dsh_test_seq = self.settings_state.dsh_test_seq.wrapping_add(1);
+        self.settings_state.testing_llm = false;
+        self.settings_state.llm_test_result = None;
+        self.settings_state.llm_test_error = None;
+    }
+
+    pub fn set_llm_draft_mode(&mut self, mode: LlmMode, cx: &mut Context<Self>) {
+        // 仅切换设置页草稿模式；发现 DSH 模型需用户手动点击「刷新模型」。
+        self.settings_state.draft_llm_mode = mode;
+        self.invalidate_llm_test_state();
+        cx.notify();
+    }
+
+    /// 手动探测 DSH 模型目录；不自动启动进程，新发现模型默认停用，不自动切换选择。
+    pub fn start_dsh_discovery(&mut self, cx: &mut Context<Self>) {
+        if self.settings_state.dsh_discovering {
+            return;
+        }
+        let mut probe_cfg = self.settings_state.dsh_draft.clone();
+        probe_cfg.executable = self.llm_dsh_exec_input.read(cx).text();
+        probe_cfg.normalize_executable();
+        let exec_norm = probe_cfg.executable.clone();
+        self.settings_state.dsh_draft.executable = exec_norm.clone();
+        let seq = self.settings_state.dsh_discover_seq.wrapping_add(1);
+        self.settings_state.dsh_discover_seq = seq;
+        self.settings_state.dsh_discovering = true;
+        self.settings_state.dsh_probe_status = DshProbeStatus::Discovering;
+        self.settings_state.dsh_probe_error = None;
+        self.settings_state.dsh_notice = None;
+        cx.notify();
+        let task = cx.background_spawn(async move { vernier_core::dsh::discover(&probe_cfg) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.settings_state.dsh_discover_seq != seq {
+                    return;
+                }
+                // 可执行路径在探测期间被修改时丢弃结果。
+                let cur_exec = {
+                    let raw = this.llm_dsh_exec_input.read(cx).text();
+                    let mut c = this.settings_state.dsh_draft.clone();
+                    c.executable = raw;
+                    c.executable_path()
+                };
+                if cur_exec != exec_norm {
+                    this.settings_state.dsh_discovering = false;
+                    if this.settings_state.dsh_probe_status == DshProbeStatus::Discovering {
+                        this.settings_state.dsh_probe_status = DshProbeStatus::Idle;
+                    }
+                    cx.notify();
+                    return;
+                }
+                this.settings_state.dsh_discovering = false;
+                match res {
+                    Ok(models) => {
+                        let prev_selection = {
+                            let d = &this.settings_state.dsh_draft;
+                            (d.provider.clone(), d.model.clone(), d.reasoning_effort.clone(), d.is_selection_valid())
+                        };
+                        let prev_label = if prev_selection.0.is_empty() || prev_selection.1.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}/{}", prev_selection.0.trim(), prev_selection.1.trim())
+                        };
+                        this.settings_state.dsh_draft.apply_discovery(models);
+                        let d = &this.settings_state.dsh_draft;
+                        let new_label = if d.is_selection_valid() { d.selection_label() } else { String::new() };
+                        let allowed_cnt = d.models.iter().filter(|m| d.is_allowed(&m.provider, &m.model)).count();
+                        let count = d.models.len();
+                        this.settings_state.dsh_notice = if count == 0 {
+                            Some("DSH 未发现任何模型：请确认 DSH 已安装并支持模型列表，或点击「刷新模型」重试。".into())
+                        } else if !prev_label.is_empty() && new_label.is_empty() {
+                            Some(format!("原选择 {prev_label} 已停用、已不在最新目录中或推理强度无效，已清空当前模型（不会自动切换到其他模型）。"))
+                        } else if allowed_cnt == 0 {
+                            Some(format!("共发现 {count} 个模型，默认均未允许；请为需要的模型开启「允许」，再点击「选择」设为当前模型。"))
+                        } else {
+                            None
+                        };
+                        let d = &this.settings_state.dsh_draft;
+                        let next_selection = (d.provider.clone(), d.model.clone(), d.reasoning_effort.clone(), d.is_selection_valid());
+                        if next_selection != prev_selection {
+                            this.invalidate_llm_test_state();
+                        }
+                        this.settings_state.dsh_probe_status = DshProbeStatus::Ready;
+                    }
+                    Err(e) => {
+                        this.settings_state.dsh_probe_status = DshProbeStatus::Failed;
+                        this.settings_state.dsh_probe_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_dsh_model_allowed(&mut self, provider: &str, model: &str, cx: &mut Context<Self>) {
+        let d = &mut self.settings_state.dsh_draft;
+        let next = !d.is_allowed(provider, model);
+        let selected = d.provider.trim() == provider.trim() && d.model.trim() == model.trim();
+        d.set_allowed(provider, model, next);
+        self.settings_state.dsh_notice = if !next && selected {
+            Some("已停用当前模型并清空选择；不会自动切换到其他模型。".into())
+        } else if next && d.provider.is_empty() {
+            Some("已允许该模型；请在列表中点「选择」设为当前模型（不会自动选择）。".into())
+        } else {
+            None
+        };
+        self.invalidate_llm_test_state();
+        cx.notify();
+    }
+
+    pub fn select_dsh_draft_model(&mut self, provider: &str, model: &str, cx: &mut Context<Self>) {
+        if self.settings_state.dsh_draft.select_model(provider, model) {
+            self.settings_state.dsh_notice = None;
+            self.invalidate_llm_test_state();
+        }
+        cx.notify();
+    }
+
+    pub fn set_dsh_draft_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
+        if self.settings_state.dsh_draft.set_reasoning_effort(effort) {
+            self.invalidate_llm_test_state();
+        }
+        cx.notify();
     }
 
     pub fn save_connection_settings(&mut self, cx: &mut Context<Self>) {
@@ -3476,5 +3760,11 @@ impl gpui::Render for VernierApp {
                     ),
             )
             .child(self.render_overlay(t, cx))
+    }
+}
+
+impl Drop for VernierApp {
+    fn drop(&mut self) {
+        let _ = vernier_core::dsh::shutdown();
     }
 }

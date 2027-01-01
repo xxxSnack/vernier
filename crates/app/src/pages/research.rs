@@ -11,10 +11,12 @@ impl VernierApp {
     pub fn page_research(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
         let mut root = div().flex().flex_col().gap(px(14.)).w_full();
-        let llm_ready = self.settings.llm_with_proxy().is_ready();
+        let llm_cfg = self.settings.llm_with_proxy();
+        let llm_ready = llm_cfg.is_ready();
+        let brand = llm_cfg.display_brand();
         let controls = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap()
             .child(div().w(px(110.)).child(self.research_input.clone()))
-            .child(chip_btn(t, "rs-llm", if self.research.use_llm && llm_ready { "DeepSeek · 开" } else { "DeepSeek · 关" }, self.research.use_llm && llm_ready).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.research.use_llm = !this.research.use_llm; cx.notify(); })))
+            .child(chip_btn(t, "rs-llm", if self.research.use_llm && llm_ready { format!("{brand} · 开") } else { format!("{brand} · 关") }, self.research.use_llm && llm_ready).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.research.use_llm = !this.research.use_llm; cx.notify(); })))
             .child(btn_icon(t, "rs-export", Icon::Download, "导出报告", false, self.research.report.is_none()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_research_md(cx))))
             .child(btn_icon(t, "rs-run", Icon::Play, if self.research.running { "研究中…" } else { "运行深度研究" }, true, self.research.running).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_research(cx))));
         root = root.child(page_title(t, "深度研究", "", Some(controls)));
@@ -85,7 +87,7 @@ impl VernierApp {
                             this.research_input.update(cx, |i, cx| i.set_text("600519", cx));
                             this.run_research(cx);
                         }))))
-                    .when(!llm_ready, |d| d.child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("未配置 DeepSeek API Key 时使用规则引擎生成；配置后可获得 DeepSeek 分阶段摘要与综合裁决。"))),
+                    .when(!llm_ready, |d| d.child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child(if llm_cfg.mode == vernier_core::llm::LlmMode::Api { "未配置 API Key 时使用规则引擎生成；配置后可获得 DeepSeek 分阶段摘要与综合裁决。" } else { "DSH 未就绪时使用规则引擎生成；在 AI 模型设置中显式允许并选择模型保存后可获得 DSH 分阶段摘要与综合裁决。" }))),
             ));
         };
         let head = card(t)

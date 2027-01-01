@@ -595,6 +595,16 @@ pub struct SettingsState {
     pub testing_llm: bool,
     pub llm_test_result: Option<String>,
     pub llm_test_error: Option<String>,
+    /// 设置页顶部草稿模式：未点击“保存”前不改变 `settings.llm.mode`。
+    pub draft_llm_mode: vernier_core::llm::LlmMode,
+    /// DSH 模型选择/允许开关草稿（显式保存时写入 `settings.llm.dsh`）。
+    pub dsh_draft: vernier_core::llm::DshConfig,
+    pub dsh_discovering: bool,
+    pub dsh_probe_status: DshProbeStatus,
+    pub dsh_probe_error: Option<String>,
+    pub dsh_notice: Option<String>,
+    pub dsh_discover_seq: u64,
+    pub dsh_test_seq: u64,
     pub checking_sources: bool,
     pub source_message: Option<String>,
     pub show_key: bool,
@@ -603,6 +613,15 @@ pub struct SettingsState {
     pub webhook_testing: bool,
     pub webhook_message: Option<String>,
     pub schedules: Vec<ScheduledTask>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DshProbeStatus {
+    #[default]
+    Idle,
+    Discovering,
+    Ready,
+    Failed,
 }
 
 #[derive(Clone, Debug)]
@@ -1158,6 +1177,8 @@ pub struct VernierApp {
     pub llm_model_input: Entity<TextInput>,
     pub llm_fallback_input: Entity<TextInput>,
     pub llm_proxy_input: Entity<TextInput>,
+    pub llm_dsh_exec_input: Entity<TextInput>,
+    pub dsh_models_scroll: gpui::ScrollHandle,
     pub proxy_input: Entity<TextInput>,
     pub webhook_url_input: Entity<TextInput>,
     pub refresh_input: Entity<TextInput>,

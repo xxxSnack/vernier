@@ -310,7 +310,7 @@ pub fn answer(kb: &KnowledgeBase, llm: Option<&LlmConfig>, query: &str) -> Resul
         let user = format!("问题：{query}\n\n资料：\n{context}\n请用中文简洁回答，并列出引用编号。");
         match cfg.complete(system, &user) {
             Ok(text) if !text.trim().is_empty() => {
-                return Ok(RagAnswer { query: query.into(), mode: "llm".into(), answer: text, citations: hits, note: format!("{} 基于本地知识库检索结果生成", cfg.model) });
+                return Ok(RagAnswer { query: query.into(), mode: "llm".into(), answer: text, citations: hits, note: format!("{} 基于本地知识库检索结果生成", cfg.model_label()) });
             }
             Ok(_) => {}
             Err(e) => {
