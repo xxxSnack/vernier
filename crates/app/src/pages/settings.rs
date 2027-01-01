@@ -660,13 +660,15 @@ impl VernierApp {
     fn api_direct_card(&mut self, t: crate::theme::Theme, cx: &mut Context<Self>) -> Div {
         let saved = self.settings.llm_with_proxy();
         let api_saved_ready = saved.mode == LlmMode::Api && saved.is_ready();
-        let provider_label = vernier_core::llm::presets().iter().find(|p| p.id == saved.provider).map(|p| p.label).unwrap_or("自定义");
+        let base = self.llm_base_input.read(cx).text();
+        let provider = vernier_core::llm::presets().iter().find(|p| p.base_url == base.trim());
+        let provider_label = provider.map(|p| p.label).unwrap_or("自定义");
         let mut preset_row = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap().w_full()
             .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("服务商"));
         for p in vernier_core::llm::presets() {
             let id = p.id;
             let label = p.label;
-            let active = saved.provider == id;
+            let active = provider.is_some_and(|p| p.id == id);
             preset_row = preset_row.child(chip_btn(t, format!("set-llm-preset-{id}"), label, active).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.apply_llm_preset(id, cx))));
         }
 
@@ -711,7 +713,7 @@ impl VernierApp {
                     .child(save_btn),
             )
             .child(banner(t, "支持 OpenAI 兼容服务；主模型失败会按退避重试，再尝试备用模型；本地回环端点（127.0.0.1/localhost）无需 API Key。API Key 以明文保存在本机 settings.json，请勿分享 data 目录、设置导出 JSON 或截图中的 Key。", t.warn))
-            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("「服务商」预设按钮会立即应用并保存该服务商的 Base URL 与默认模型；其他字段修改后点击「保存」。不影响已保存的 DSH 配置。"))
+            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("选择预设会填入地址和默认模型。切换地址时会清空草稿中的 Key 和备用模型，点击「保存」后生效。"))
             .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("「测试连接」使用当前输入发起一次真实请求（可能消耗 API 额度）并显示耗时。"))
             .when_some(self.settings_state.llm_test_result.clone(), |d, r| d.child(banner(t, &format!("连接成功：{}", r), t.good)))
             .when_some(self.settings_state.llm_test_error.clone(), |d, e| d.child(banner(t, &format!("连接失败：{}", e), t.up)))

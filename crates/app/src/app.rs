@@ -272,7 +272,16 @@ impl VernierApp {
         }
         subs.push(cx.subscribe(&app.llm_dsh_exec_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Changed) {
-                // 文本变更使旧探测与测试结果失效；仅光标/焦点变化不会触发。
+                let draft = &mut this.settings_state.dsh_draft;
+                let previous = draft.executable_path();
+                draft.executable = this.llm_dsh_exec_input.read(cx).text();
+                draft.normalize_executable();
+                if draft.executable == previous {
+                    return;
+                }
+                draft.allowed.clear();
+                draft.apply_discovery(Vec::new());
+                this.settings_state.dsh_notice = Some("DSH 路径已更改，请刷新模型并重新选择。".into());
                 this.settings_state.dsh_discover_seq = this.settings_state.dsh_discover_seq.wrapping_add(1);
                 this.settings_state.dsh_discovering = false;
                 this.settings_state.dsh_probe_status = DshProbeStatus::Idle;
@@ -2188,13 +2197,7 @@ impl VernierApp {
 
     fn apply_settings_snapshot(&mut self, mut settings: Settings, cx: &mut Context<Self>) -> bool {
         // 导入/恢复快照时保留本机已信任的 DSH 可执行路径，绝不因导入文件指定路径而启动程序。
-        let input_exec = self.llm_dsh_exec_input.read(cx).text();
-        let trusted_exec = if input_exec.trim().is_empty() {
-            self.settings.llm.dsh.executable_path()
-        } else {
-            input_exec
-        };
-        settings.llm.dsh.executable = trusted_exec;
+        settings.llm.dsh.executable = self.settings.llm.dsh.executable_path();
         settings.llm.normalize();
         if let Err(e) = self.store.try_save_settings(&settings) {
             self.set_toast(format!("设置保存失败：{e}"), cx);
@@ -2452,9 +2455,9 @@ impl VernierApp {
         let old_mode = next.llm.mode;
         let old_dsh = next.llm.dsh.clone();
         let draft_mode = self.settings_state.draft_llm_mode;
-        next.llm.proxy = self.llm_proxy_input.read(cx).text().trim().to_string();
         match draft_mode {
             LlmMode::Api => {
+                next.llm.proxy = self.llm_proxy_input.read(cx).text().trim().to_string();
                 // 仅更新直连配置，保留 DSH 配置原样（含模型目录、允许名单与思考等级）。
                 let base = self.llm_base_input.read(cx).text();
                 let key = self.llm_key_input.read(cx).text();
@@ -2489,7 +2492,9 @@ impl VernierApp {
             return;
         }
         self.settings = next;
-        self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
+        if draft_mode == LlmMode::Dsh {
+            self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
+        }
         if old_mode != self.settings.llm.mode || old_dsh != self.settings.llm.dsh {
             let _ = vernier_core::dsh::invalidate();
         }
@@ -2502,33 +2507,18 @@ impl VernierApp {
     }
 
     pub fn apply_llm_preset(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut next = self.settings.clone();
-        if !next.llm.apply_preset(id) {
+        let mut cfg = self.settings.llm.clone();
+        if !cfg.apply_preset(id) {
             return;
         }
-        let old_mode = next.llm.mode;
-        let old_dsh = next.llm.dsh.clone();
-        next.llm.mode = LlmMode::Api;
-        next.llm.enabled = true;
-        if let Err(e) = self.store.try_save_settings(&next) {
-            self.set_toast(format!("保存预设失败：{e}"), cx);
-            cx.notify();
-            return;
+        if self.llm_base_input.read(cx).text().trim().trim_end_matches('/') != cfg.base_url.trim_end_matches('/') {
+            self.llm_key_input.update(cx, |i, cx| i.set_text(String::new(), cx));
+            self.llm_fallback_input.update(cx, |i, cx| i.set_text(String::new(), cx));
         }
-        let cfg = next.llm.clone();
-        self.settings = next;
-        self.settings_state.draft_llm_mode = LlmMode::Api;
-        self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
         self.llm_base_input.update(cx, |i, cx| i.set_text(cfg.base_url.clone(), cx));
         self.llm_model_input.update(cx, |i, cx| i.set_text(cfg.model.clone(), cx));
-        if old_mode != self.settings.llm.mode || old_dsh != self.settings.llm.dsh {
-            let _ = vernier_core::dsh::invalidate();
-        }
-        let ready = self.settings.llm_with_proxy().is_ready();
-        self.agents.use_llm = ready;
-        self.research.use_llm = ready;
         self.invalidate_llm_test_state();
-        self.set_toast(format!("已切换到 {} 预设：{}", cfg.provider, cfg.model), cx);
+        self.set_toast(format!("已填入 {} 预设，保存后生效", cfg.provider), cx);
     }
 
     pub fn save_webhook_settings(&mut self, cx: &mut Context<Self>) {

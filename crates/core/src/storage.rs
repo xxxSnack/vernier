@@ -122,24 +122,14 @@ impl Store {
             }
             Err(_) => return (Self::corrupt_settings(), false, true),
         };
-        let raw: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(_) => return (Self::corrupt_settings(), false, true),
-        };
-        let mut s: Settings = match serde_json::from_value(raw.clone()) {
+        let mut s: Settings = match serde_json::from_str(&text) {
             Ok(s) => s,
             Err(_) => return (Self::corrupt_settings(), false, true),
         };
-        let raw_mode = raw.pointer("/llm/mode").and_then(|v| v.as_str()).unwrap_or("api");
-        let empty_api_model = raw
-            .pointer("/llm/model")
-            .and_then(|v| v.as_str())
-            .map(|m| m.trim().is_empty())
-            .unwrap_or(false);
+        let allow_env = s.llm.mode == crate::llm::LlmMode::Api
+            && !s.llm.model.trim().is_empty()
+            && s.llm.base_url.trim().trim_end_matches('/') == crate::llm::LlmConfig::default().base_url;
         Self::normalize_settings(&mut s);
-        let allow_env = raw_mode.eq_ignore_ascii_case("api")
-            && !empty_api_model
-            && s.llm.mode == crate::llm::LlmMode::Api;
         (s, allow_env, false)
     }
 
