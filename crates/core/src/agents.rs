@@ -249,6 +249,16 @@ fn llm_verdict(cfg: &LlmConfig, role: &str, brief: &str, digest: &str, extra: &s
     cfg.complete_json::<LlmVerdictOut>(&system, &user)
 }
 
+fn join_worker_results(
+    handles: Vec<std::thread::ScopedJoinHandle<'_, Result<LlmAnalystOut, String>>>,
+) -> Vec<(usize, Result<LlmAnalystOut, String>)> {
+    handles
+        .into_iter()
+        .enumerate()
+        .map(|(i, handle)| (i, handle.join().unwrap_or_else(|_| Err("LLM 线程异常".into()))))
+        .collect()
+}
+
 /// 运行完整的多智能体工作流（无历史记忆）。
 pub fn run_agents(ctx: &StockContext, llm: Option<&LlmConfig>) -> AgentAnalysis {
     run_agents_with_memory(ctx, llm, "")
@@ -517,12 +527,11 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
                         let role = role.to_string();
                         let title = title.to_string();
                         let focus = focus.to_string();
-                        let r = llm_analyst(cfg, brief, &role, &title, &focus);
-                        (i, r)
+                        llm_analyst(cfg, brief, &role, &title, &focus)
                     })
                 })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| (0, Err("LLM 线程异常".into())))).collect()
+            join_worker_results(handles)
         });
         for (i, res) in results {
             let (role, _, _) = ROLE_PROMPTS[i];
@@ -1000,6 +1009,19 @@ pub fn performance_stats(records: &[DecisionRecord]) -> PerformanceStats {
 mod tests {
     use super::*;
     use crate::fixtures::sample_stock_context;
+
+    #[test]
+    fn worker_panic_is_attributed_to_correct_index() {
+        let results = std::thread::scope(|scope| {
+            join_worker_results(vec![
+                scope.spawn(|| Ok(LlmAnalystOut::default())),
+                scope.spawn(|| panic!("worker panic")),
+            ])
+        });
+        assert!(matches!(results[0], (0, Ok(_))));
+        assert_eq!(results[1].0, 1);
+        assert!(results[1].1.is_err());
+    }
 
     #[test]
     fn agents_workflow_is_complete_and_bounded() {
