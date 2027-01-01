@@ -19,3 +19,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS 上不开 font-kit 则文字只占位不渲染（GPUI 官方要求）。
+gpui_platform = { version = "0.3", features = ["font-kit"] }
