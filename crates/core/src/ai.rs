@@ -420,16 +420,20 @@ pub fn review_comment(svc: &MarketService, settings: &Settings) -> Result<String
     llm_brief(&cfg, "你是A股短线复盘研究员。基于真实盘面数据输出 250-350 字复盘：情绪周期阶段、主线与分歧、资金与龙虎榜信号、明日观察条件与风险；只引用给定数字，不编造，不承诺收益，中文回答。", &user)
 }
 
+fn portfolio_user_prompt(check: &workflows::PortfolioCheck) -> String {
+    let holdings: String = check.ledger.holdings.iter().map(|h| format!("{} {} 数量{:.0} 成本{:.2} 现价{:.2} 盈亏{:+.2}% 权重{:.1}%", h.symbol, h.name, h.qty, h.avg_cost, h.price, h.pnl_pct, h.weight)).collect::<Vec<_>>().join("；");
+    let m = &check.metrics;
+    format!(
+        "总资产 {:.2} 可用现金 {:.2} 累计收益 {:.2}% 年化波动 {:.2}% 最大回撤 {:.2}% VaR95 {:.2}% 集中度HHI {:.3} 行业暴露：{:?}。\n持仓：{}\n压力情景：{}\n数据缺口：{}",
+        check.ledger.total_asset, check.ledger.cash, m.total_return * 100.0, m.annual_vol * 100.0, m.max_drawdown * 100.0, m.var95 * 100.0, m.hhi, m.industry_exposure, if holdings.is_empty() { "空仓".into() } else { holdings }, check.scenarios.iter().map(|s| format!("{} 组合收益 {:.2}% 回撤 {:.2}%", s.name, s.portfolio_return, s.max_drawdown)).collect::<Vec<_>>().join("；"), m.gaps.join("；")
+    )
+}
+
 /// 持仓 AI 诊断（真实行情/F10/风险指标）。
 pub fn portfolio_comment(svc: &MarketService, settings: &Settings, ledger: &LedgerData) -> Result<String, String> {
     let cfg = ready_llm(settings)?;
     let check = workflows::portfolio_live(svc, ledger)?;
-    let holdings: String = check.ledger.holdings.iter().map(|h| format!("{} {} 数量{:.0} 成本{:.2} 现价{:.2} 盈亏{:+.2}% 权重{:.1}%", h.symbol, h.name, h.qty, h.avg_cost, h.price, h.pnl_pct, h.weight)).collect::<Vec<_>>().join("；");
-    let m = &check.metrics;
-    let user = format!(
-        "总资产 {:.2} 可用现金 {:.2} 累计收益 {:.2}% 年化波动 {:.2}% 最大回撤 {:.2}% VaR95 {:.2}% 集中度HHI {:.3} 行业暴露：{:?}。\n持仓：{}\n压力情景：{}\n数据缺口：{}",
-        check.ledger.total_asset, check.ledger.cash, m.total_return * 100.0, m.annual_vol * 100.0, m.max_drawdown * 100.0, m.var95 * 100.0, m.hhi, m.industry_exposure, if holdings.is_empty() { "空仓".into() } else { holdings }, check.scenarios.iter().map(|s| format!("{} 组合收益 {:.2}% 回撤 {:.2}%", s.name, s.portfolio_return * 100.0, s.max_drawdown * 100.0)).collect::<Vec<_>>().join("；"), m.gaps.join("；")
-    );
+    let user = portfolio_user_prompt(&check);
     llm_brief(&cfg, "你是A股组合风控顾问。基于真实持仓与风险指标给出 250-350 字诊断：集中度/回撤/流动性风险、情景压力结论、调整建议与触发条件；只能引用给定数字，不编造，不承诺收益，中文回答。", &user)
 }
 
@@ -442,4 +446,27 @@ pub fn test_llm(settings: &Settings) -> Result<String, String> {
 /// 获取可选策略列表（供问财提示）。
 pub fn strategy_prompt_catalog() -> Vec<(String, String, String)> {
     strategies().iter().map(|s| (s.id.to_string(), s.name.to_string(), s.category.to_string())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::ScenarioResult;
+
+    #[test]
+    fn portfolio_prompt_scales_only_fractional_metrics() {
+        let mut check = workflows::PortfolioCheck::default();
+        check.metrics.total_return = 0.125;
+        check.metrics.max_drawdown = -0.15;
+        check.scenarios.push(ScenarioResult {
+            name: "压力测试".into(),
+            portfolio_return: -12.5,
+            max_drawdown: -18.25,
+            ..Default::default()
+        });
+        let prompt = portfolio_user_prompt(&check);
+        assert!(prompt.contains("累计收益 12.50%"), "{prompt}");
+        assert!(prompt.contains("最大回撤 -15.00%"), "{prompt}");
+        assert!(prompt.contains("压力测试 组合收益 -12.50% 回撤 -18.25%"), "{prompt}");
+    }
 }
