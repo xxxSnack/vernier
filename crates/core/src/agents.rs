@@ -178,7 +178,11 @@ pub fn data_brief(ctx: &StockContext) -> String {
         }
     }
     if s.len() > 12000 {
-        s.truncate(12000);
+        let mut cut = 12000;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
     }
     s
 }
@@ -1043,5 +1047,19 @@ mod tests {
         assert!(brief.contains("【行情】"));
         assert!(brief.contains("【财务 F10】"));
         assert!(brief.contains("【资金流】"));
+    }
+
+    #[test]
+    fn data_brief_truncates_across_chinese_boundary() {
+        let mut ctx = sample_stock_context();
+        for prefix in ["", "a", "aa"] {
+            ctx.news = vec![NewsItem {
+                title: format!("{prefix}{}", "中".repeat(4000)),
+                ..Default::default()
+            }];
+            let brief = data_brief(&ctx);
+            assert!((11998..=12000).contains(&brief.len()));
+            assert!(brief.ends_with('中'));
+        }
     }
 }
