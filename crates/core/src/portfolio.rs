@@ -28,7 +28,6 @@ pub fn replay_trades(
             summary.bad_rows.push(format!("无效流水：{} {} qty={} price={}", t.date, t.symbol, t.qty, t.price));
             continue;
         }
-        summary.total_fees += t.fee.max(0.0);
         let e = book.entry(t.symbol.clone()).or_insert((0.0, 0.0));
         match t.side {
             TradeSide::Buy => {
@@ -56,6 +55,7 @@ pub fn replay_trades(
                 }
             }
         }
+        summary.total_fees += t.fee.max(0.0);
     }
     let mut holdings: Vec<Holding> = Vec::new();
     let mut total_mv = 0.0;
@@ -318,6 +318,21 @@ mod tests {
             playbook: String::new(),
             note: String::new(),
         }
+    }
+
+    #[test]
+    fn replay_excludes_rejected_orders_from_fees() {
+        let trades = vec![
+            trade("1", "2026-01-02", "600519", TradeSide::Buy, 100.0, 100.0),
+            trade("2", "2026-01-03", "600519", TradeSide::Sell, 120.0, 50.0),
+            trade("3", "2026-01-04", "600519", TradeSide::Buy, 100.0, 1_000.0),
+            trade("4", "2026-01-05", "600519", TradeSide::Sell, 120.0, 1_000.0),
+        ];
+        let s = replay_trades(&trades, &HashMap::new(), &HashMap::new(), 20_000.0);
+        assert_eq!(s.bad_rows.len(), 2);
+        assert_eq!(s.total_fees, 10.0);
+        assert_eq!(s.cash, 15_990.0);
+        assert_eq!(s.holdings[0].qty, 50.0);
     }
 
     #[test]
