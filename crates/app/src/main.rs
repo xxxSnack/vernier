@@ -39,6 +39,15 @@ fn main() {
                 KeyBinding::new("ctrl-x", state::vernier_input::InputCut, Some("TextInput")),
                 KeyBinding::new("ctrl-k", state::vernier_app::FocusSearch, None),
             ]);
+            // macOS 习惯用 ⌘：与 ctrl 双绑，Windows/Linux 不受影响。
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([
+                KeyBinding::new("cmd-a", state::vernier_input::InputSelectAll, Some("TextInput")),
+                KeyBinding::new("cmd-v", state::vernier_input::InputPaste, Some("TextInput")),
+                KeyBinding::new("cmd-c", state::vernier_input::InputCopy, Some("TextInput")),
+                KeyBinding::new("cmd-x", state::vernier_input::InputCut, Some("TextInput")),
+                KeyBinding::new("cmd-k", state::vernier_app::FocusSearch, None),
+            ]);
             let (w, h) = (1180.0f32, 760.0f32);
             let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
             let options = WindowOptions {

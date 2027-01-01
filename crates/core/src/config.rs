@@ -173,11 +173,40 @@ impl Settings {
     }
 }
 
-/// 数据根目录：VERNIER_HOME > exe 同目录/data > 项目 data/。
+/// 数据根目录：VERNIER_HOME > macOS Application Support > exe 同目录/data > 项目 data/。
+/// macOS 打成 .app 后 exe 在 bundle 内，往 bundle 写数据会破坏签名且
+/// /Applications 通常只读，故默认走 ~/Library/Application Support/Vernier/。
+/// 开发模式（向上能找到 workspace 的 Cargo.toml）仍用项目 data/，方便调试。
 pub fn data_dir() -> PathBuf {
     if let Ok(v) = std::env::var("VERNIER_HOME") {
         if !v.trim().is_empty() {
             return PathBuf::from(v);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let in_workspace = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let mut cur = exe.parent().map(|d| d.to_path_buf());
+                while let Some(d) = cur {
+                    if d.join("Cargo.toml").exists() && d.join("crates").exists() {
+                        return Some(());
+                    }
+                    cur = d.parent().map(|p| p.to_path_buf());
+                }
+                None
+            })
+            .is_some();
+        if !in_workspace {
+            if let Ok(home) = std::env::var("HOME") {
+                if !home.trim().is_empty() {
+                    return PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("Vernier");
+                }
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
