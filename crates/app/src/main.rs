@@ -6,6 +6,7 @@ mod chart;
 mod dsh_team;
 mod dsh_ui;
 mod icons;
+mod markdown;
 mod pages;
 mod state;
 mod theme;

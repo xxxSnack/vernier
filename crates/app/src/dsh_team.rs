@@ -418,6 +418,7 @@ pub fn on_mode_switched(app: &mut VernierApp, cx: &mut Context<VernierApp>, enab
     app.agents.generation = app.agents.generation.wrapping_add(1);
     app.agents.running = false;
     app.agents.started_at = None;
+    app.agents.selected_analyst = None;
     app.dsh.team.on_mode_switched(enabled);
     cx.notify();
 }
@@ -773,6 +774,8 @@ fn poll_team_worker(
                     let analysis = prepared.analysis;
                     app.agents.analysis = Some(analysis);
                     app.agents.elapsed_ms = Some(elapsed_ms);
+                    app.agents.selected_analyst = None;
+                    app.agents.view = crate::state::SubPageView::Report;
                     app.agents.history = app.store.list_agents();
                     app.agents.error = None;
                     app.dsh.team.error = None;

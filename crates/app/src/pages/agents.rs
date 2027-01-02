@@ -5,7 +5,7 @@ use crate::state::{Page, VernierApp};
 use crate::widgets::*;
 use gpui::prelude::*;
 use crate::icons::{icon, Icon};
-use gpui::{div, linear_color_stop, linear_gradient, px, rgb, Animation, AnimationExt, ClickEvent, Context, Div, FontWeight};
+use gpui::{div, px, rgb, Animation, AnimationExt, ClickEvent, Context, Div, FontWeight};
 use std::time::Duration;
 
 fn workflow_strip(t: crate::theme::Theme, running: bool) -> Div {
@@ -55,17 +55,6 @@ fn stance_counts(a: &vernier_core::domain::AgentAnalysis) -> (usize, usize, usiz
     (bull, bear, neutral)
 }
 
-fn quality_score(q: &str) -> f64 {
-    match q {
-        "A" => 92.0,
-        "B" => 80.0,
-        "C" => 66.0,
-        "D" => 50.0,
-        "F" => 30.0,
-        _ => 62.0,
-    }
-}
-
 fn analysis_mode_brand(a: &vernier_core::domain::AgentAnalysis) -> &'static str {
     // 团队模式由 agent_team 固定写入 `DSH 团队协作`；其余均为内置多智能体/规则引擎结果。
     if a.mode.contains("DSH 团队") {
@@ -75,114 +64,978 @@ fn analysis_mode_brand(a: &vernier_core::domain::AgentAnalysis) -> &'static str 
     }
 }
 
-fn agent_metrics(t: crate::theme::Theme, a: Option<&vernier_core::domain::AgentAnalysis>, elapsed_ms: Option<u64>) -> Div {
-    let (consensus, confidence, split, elapsed, votes) = match a {
-        Some(a) => {
-            let (bull, bear, neutral) = stance_counts(a);
-            let total = bull + bear + neutral;
-            let consensus = if total == 0 { "--".to_string() } else if bull >= bear && bull >= neutral { format!("偏多 {}/{}", bull, total) } else if bear >= bull && bear >= neutral { format!("偏空 {}/{}", bear, total) } else { format!("中性 {}/{}", neutral, total) };
-            let conf_score = match a.final_decision.confidence.as_str() { "高" => 88.0, "中" => 62.0, "低" => 35.0, _ => 50.0 };
-            let split = format!("多 {} / 空 {} / 中 {}", bull, bear, neutral);
-            (consensus, format!("{} · {:.0}", a.final_decision.confidence, conf_score), split, elapsed_ms.map(|ms| format!("{:.1}s", ms as f64 / 1000.0)).unwrap_or_else(|| "已记录".into()), format!("{} 票", total))
-        }
-        None => ("--".to_string(), "待运行".into(), "--".into(), if elapsed_ms.is_some() { "运行中" } else { "--" }.into(), "--".into()),
-    };
-    div().flex().flex_row().gap(px(6.)).flex_wrap().w_full()
-        .child(stat(t, "共识", consensus, Some("分析师立场汇总".into()), None))
-        .child(stat(t, "置信度", confidence, Some("最终裁决".into()), None))
-        .child(stat(t, "投票分布", votes, Some(split), None))
-        .child(stat(t, "耗时", elapsed, Some("本次协作".into()), None))
+fn status_dot_sm(color: u32) -> Div {
+    div()
+        .w(px(6.))
+        .h(px(6.))
+        .rounded(px(99.))
+        .bg(rgb(color))
+        .flex_none()
 }
 
-fn agent_side_panel(
-    t: crate::theme::Theme,
-    a: Option<&vernier_core::domain::AgentAnalysis>,
-    elapsed_ms: Option<u64>,
-    role_preview: &[(String, String)],
-    role_total: usize,
-    role_unit: &str,
-) -> Div {
-    let metrics_card = card(t).w(px(300.)).flex_none()
-        .child(section_header(t, "协作面板", None).child(tag(t, if a.is_some() { "已完成" } else { "待运行" }, if a.is_some() { t.good } else { t.muted })))
-        .child(agent_metrics(t, a, elapsed_ms));
-    let mut roles = div().flex().flex_row().gap(px(6.)).flex_wrap().w_full();
-    if let Some(a) = a {
-        if a.analysts.is_empty() {
-            roles = roles.child(empty_state(t, "本次没有可解析的角色报告"));
-        }
-        for ar in &a.analysts {
-            let q = quality_score(&ar.quality);
-            let failed = ar.quality == "F";
-            roles = roles.child(div().flex().flex_col().gap(px(3.)).w(px(186.)).p(px(7.)).rounded(px(6.)).bg(rgb(t.surface2))
-                .border_1().border_color(rgb(if failed { t.warn } else { t.border_soft }))
-                .child(div().flex().flex_row().items_center().justify_between().gap(px(6.))
-                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text)).child(ar.title.clone()))
-                    .child(tag(t, if failed { "失败" } else { ar.stance.label() }, if failed { t.warn } else { match ar.stance { vernier_core::domain::Stance::Bullish => t.up, vernier_core::domain::Stance::Bearish => t.down, _ => t.muted } })))
-                .child(div().flex().flex_row().items_center().gap(px(6.))
-                    .child(div().flex_1().h(px(4.)).rounded(px(99.)).bg(rgb(t.surface3)).child(div().h_full().w(gpui::relative((q / 100.0) as f32)).rounded(px(99.)).bg(rgb(if q >= 80.0 { t.good } else if q >= 60.0 { t.warn } else { t.up }))))
-                    .child(div().text_size(px(10.)).text_color(rgb(t.muted)).child(format!("{:.0}", q)))));
-        }
+fn ro_meta_badge(t: crate::theme::Theme, text: impl Into<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .px(px(7.))
+        .py(px(2.5))
+        .rounded(px(5.))
+        .bg(rgb(t.surface2))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.muted))
+        .whitespace_nowrap()
+        .flex_none()
+        .child(text.into())
+}
+
+fn ro_mono_meta(t: crate::theme::Theme, text: impl Into<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(t.surface2))
+        .font_family("JetBrains Mono")
+        .text_size(px(10.5))
+        .text_color(rgb(t.muted))
+        .whitespace_nowrap()
+        .flex_none()
+        .child(text.into())
+}
+
+fn stance_badge(t: crate::theme::Theme, stance: vernier_core::domain::Stance, failed: bool) -> Div {
+    let (label, color, bg) = if failed {
+        ("失败", t.warn, t.surface2)
     } else {
-        for (name, detail) in role_preview {
-            roles = roles.child(div().flex().flex_col().gap(px(3.)).w(px(186.)).p(px(8.)).rounded(px(7.)).bg(rgb(t.surface2)).border_1().border_color(rgb(t.border_soft))
-                .child(div().flex().flex_row().items_center().justify_between().gap(px(6.))
-                    .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(name.clone()))
-                    .child(div().w(px(5.)).h(px(5.)).rounded(px(99.)).bg(rgb(t.faint))))
-                .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(detail.clone())));
+        match stance {
+            vernier_core::domain::Stance::Bullish => ("偏多", t.up, t.up_soft),
+            vernier_core::domain::Stance::Bearish => ("偏空", t.down, t.down_soft),
+            _ => ("中性", t.muted, t.surface2),
         }
-        if role_preview.is_empty() {
-            roles = roles.child(empty_state(t, "当前团队尚未选择角色"));
-        }
-    }
-    let roles_count = if let Some(a) = a {
-        a.analysts.len()
-    } else {
-        role_total
     };
-    let roles_card = card(t).flex_1().min_w(px(400.))
-        .child(section_header(t, "智能体分工", None).child(tag(t, format!("{} 位", roles_count), t.accent)))
-        .child(roles);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .px(px(7.))
+        .py(px(2.5))
+        .rounded(px(5.))
+        .bg(rgb(bg))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color))
+        .whitespace_nowrap()
+        .flex_none()
+        .child(status_dot_sm(color))
+        .child(label)
+}
 
-    let mut vote = div().flex().flex_row().items_center().gap(px(6.)).w_full();
-    if let Some(a) = a {
-        let (bull, bear, neutral) = stance_counts(a);
-        let total = (bull + bear + neutral).max(1) as f32;
-        vote = vote
-            .child(div().flex().flex_row().h(px(10.)).flex_1().rounded(px(99.)).overflow_hidden().bg(rgb(t.surface3))
-                .when(bull > 0, |d| d.child(div().h_full().w(gpui::relative(bull as f32 / total)).bg(rgb(t.up))))
-                .when(neutral > 0, |d| d.child(div().h_full().w(gpui::relative(neutral as f32 / total)).bg(rgb(t.muted))))
-                .when(bear > 0, |d| d.child(div().h_full().w(gpui::relative(bear as f32 / total)).bg(rgb(t.down)))))
-            .child(tag(t, format!("多 {} / 空 {} / 中 {}", bull, bear, neutral), t.accent));
-    } else {
-        vote = vote.child(div().flex().flex_row().items_center().gap(px(6.)).py(px(6.)).w_full()
-            .child(icon(t, Icon::Info, 14.0, t.faint))
-            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("运行后显示多空投票分布")));
+fn quality_badge(t: crate::theme::Theme, grade: &str) -> Div {
+    let color = t.risk_color(grade);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .px(px(7.))
+        .py(px(2.5))
+        .rounded(px(5.))
+        .bg(rgb(t.surface2))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.muted))
+        .whitespace_nowrap()
+        .flex_none()
+        .child(status_dot_sm(color))
+        .child(format!("质量 {grade}"))
+}
+
+fn parse_rating_parts(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((cn, rest)) = trimmed.split_once('(') {
+        let en = rest.trim_end_matches(')').trim();
+        let cn = cn.trim();
+        if !cn.is_empty() && !en.is_empty() {
+            return (cn.to_string(), Some(en.to_string()));
+        }
     }
-    let vote_card = card(t).child(section_header(t, "投票分布", None).child(tag(t, format!("{role_total} 位{role_unit}"), t.muted))).child(vote);
+    if let Some((cn, rest)) = trimmed.split_once('（') {
+        let en = rest.trim_end_matches('）').trim();
+        let cn = cn.trim();
+        if !cn.is_empty() && !en.is_empty() {
+            return (cn.to_string(), Some(en.to_string()));
+        }
+    }
+    (trimmed.to_string(), None)
+}
 
-    let mut cross = div().flex().flex_col().gap(px(4.)).w_full();
-    if let Some(a) = a {
-        let turns: Vec<&vernier_core::domain::DebateTurn> = a.debate.iter().chain(a.risk_debate.iter()).collect();
-        if turns.is_empty() {
-            cross = cross.child(empty_state(t, "本次未产生质询记录"));
-        } else {
-            cross = cross.child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(format!("共 {} 条交叉质询 / 风险发言", turns.len())));
-            for d in turns.iter().rev().take(5) {
-                cross = cross.child(div().flex().flex_row().items_start().gap(px(5.)).w_full()
-                    .child(tag(t, format!("R{}", d.round), t.muted))
-                    .child(div().flex_1().min_w(px(0.)).text_size(px(10.5)).line_height(px(15.)).text_color(rgb(t.text)).child(format!("{}：{}", d.speaker, d.content.chars().take(80).collect::<String>()))));
+fn rating_semantic_color(t: crate::theme::Theme, rating: &str) -> u32 {
+    let lower = rating.to_lowercase();
+    if rating.contains("买入")
+        || rating.contains("增持")
+        || rating.contains("看多")
+        || rating.contains("强烈")
+        || lower.contains("buy")
+        || lower.contains("overweight")
+        || lower.contains("bull")
+    {
+        t.up
+    } else if rating.contains("卖出")
+        || rating.contains("减持")
+        || rating.contains("回避")
+        || rating.contains("看空")
+        || lower.contains("sell")
+        || lower.contains("underweight")
+        || lower.contains("bear")
+    {
+        t.down
+    } else {
+        t.accent
+    }
+}
+
+fn strip_attribution(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        if trimmed.ends_with(close) {
+            if let Some(pos) = trimmed.rfind(open) {
+                let inside = trimmed[pos + open.len_utf8()..trimmed.len() - close.len_utf8()].trim();
+                let before = trimmed[..pos].trim();
+                if !before.is_empty()
+                    && (inside.contains("DSH")
+                        || inside.contains("经理")
+                        || inside.contains("组合")
+                        || inside.contains("主控"))
+                {
+                    return (before.to_string(), Some(inside.to_string()));
+                }
             }
         }
-    } else {
-        cross = cross.child(div().flex().flex_row().items_center().gap(px(6.)).py(px(6.)).w_full()
-            .child(icon(t, Icon::Info, 14.0, t.faint))
-            .child(div().text_size(px(11.)).text_color(rgb(t.muted)).child("运行后记录多空辩论与三方风控发言")));
     }
-    let cross_card = card(t).child(section_header(t, "交叉质询记录", None).child(tag(t, "阶段 2–5", t.muted))).child(cross);
-    div().flex().flex_row().flex_wrap().gap(px(14.)).items_start().w_full()
-        .child(metrics_card)
-        .child(roles_card)
-        .child(div().flex().flex_col().gap(px(14.)).w(px(330.)).flex_none().child(vote_card).child(cross_card))
+    (trimmed.to_string(), None)
+}
+
+fn normalize_for_dedup(raw: &str) -> String {
+    let (without_attr, _) = strip_attribution(raw);
+    let body = if let Some((_, rest)) = without_attr.split_once('｜') {
+        rest
+    } else if let Some((_, rest)) = without_attr.split_once('|') {
+        rest
+    } else {
+        &without_attr
+    };
+    body.chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '*' | '`' | '#' | '｜' | '|' | '：' | ':' | '，' | ',' | '。' | '；' | ';' | '（' | '）' | '(' | ')' | '、'
+                )
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn is_duplicate_summary(summary: &str, llm_note: &str) -> bool {
+    let s = normalize_for_dedup(summary);
+    let n = normalize_for_dedup(llm_note);
+    if s.is_empty() || n.is_empty() {
+        return true;
+    }
+    s == n || n.contains(&s) || s.contains(&n)
+}
+
+fn split_evidence_source(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    // 形如：[资金流] 2026-12-31...
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((src, body)) = rest.split_once(']') {
+            let src = src.trim();
+            let body = body.trim();
+            if !src.is_empty() && !body.is_empty() {
+                return (Some(src.to_string()), body.to_string());
+            }
+        }
+    }
+    // 形如：行情：最新214.77元... 或 盘口: 买一...
+    for sep in ['：', ':'] {
+        if let Some((src, body)) = trimmed.split_once(sep) {
+            let src = src.trim();
+            let body = body.trim();
+            if !src.is_empty() && src.chars().count() <= 14 && !body.is_empty() && !src.contains("http") {
+                return (Some(src.to_string()), body.to_string());
+            }
+        }
+    }
+    // 形如：财务F10 2026-09-30...
+    if let Some((head, tail)) = trimmed.split_once(' ') {
+        let head = head.trim();
+        let tail = tail.trim();
+        if !head.is_empty()
+            && head.chars().count() <= 10
+            && !tail.is_empty()
+            && (head.contains("F10")
+                || head.contains("行情")
+                || head.contains("技术")
+                || head.contains("资金")
+                || head.contains("研报")
+                || head.contains("公告")
+                || head.contains("新闻")
+                || head.contains("筹码")
+                || head.contains("盘口"))
+        {
+            return (Some(head.to_string()), tail.to_string());
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn extract_missing_details(report: &vernier_core::domain::AnalystReport) -> Vec<String> {
+    let keywords = ["数据缺失", "缺口", "无法量化", "未披露", "暂无", "仅见", "未获取"];
+    let mut out = Vec::new();
+    for line in report.points.iter().chain(report.evidence.iter()) {
+        let cleaned = crate::markdown::strip_list_prefix(line).trim();
+        if keywords.iter().any(|kw| cleaned.contains(kw)) && !out.iter().any(|x| x == cleaned) {
+            out.push(cleaned.to_string());
+        }
+    }
+    out
+}
+
+fn matching_trace_steps<'a>(
+    a: &'a vernier_core::domain::AgentAnalysis,
+    report: &vernier_core::domain::AnalystReport,
+) -> Vec<&'a vernier_core::domain::AgentTraceStep> {
+    a.trace
+        .iter()
+        .filter(|step| {
+            (!report.role.trim().is_empty()
+                && (step.stage.contains(&report.role) || step.detail.contains(&report.role)))
+                || (!report.title.trim().is_empty()
+                    && (step.stage.contains(&report.title) || step.detail.contains(&report.title)))
+        })
+        .collect()
+}
+
+fn compact_metric_col(
+    t: crate::theme::Theme,
+    label: &str,
+    content: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .min_w(px(88.))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(t.faint))
+                .whitespace_nowrap()
+                .child(label.to_string()),
+        )
+        .child(content)
+}
+
+fn v_sep(t: crate::theme::Theme) -> Div {
+    div()
+        .w(px(1.))
+        .h(px(30.))
+        .bg(rgb(t.border_soft))
+        .flex_none()
+}
+
+fn analyst_overview_card(
+    t: crate::theme::Theme,
+    idx: usize,
+    ar: &vernier_core::domain::AnalystReport,
+    cx: &mut Context<VernierApp>,
+) -> gpui::Stateful<Div> {
+    let failed = ar.quality == "F";
+    let parsed_summary = crate::markdown::parse_inline(&ar.summary);
+    let (summary_preview, _) = parsed_summary.truncated(96);
+
+    let mut bullets = div().flex().flex_col().gap(px(5.)).w_full().min_w(px(0.));
+    for p in ar.points.iter().take(3) {
+        let stripped = crate::markdown::strip_list_prefix(p);
+        let parsed = crate::markdown::parse_inline(stripped);
+        let (preview, _) = parsed.truncated(66);
+        bullets = bullets.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(6.))
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .mt(px(7.))
+                        .w(px(4.))
+                        .h(px(4.))
+                        .rounded(px(99.))
+                        .bg(rgb(t.faint))
+                        .flex_none(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(crate::markdown::render_parsed_inline(t, &preview, 11.5, t.text)),
+                ),
+        );
+    }
+    let more_count = ar.points.len().saturating_sub(3);
+
+    div()
+        .id(eid(format!("ag-analyst-card-{idx}")))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap(px(10.))
+        .flex_1()
+        .min_w(px(0.))
+        .p(px(14.))
+        .rounded(px(10.))
+        .bg(rgb(t.surface))
+        .border_1()
+        .border_color(rgb(if failed { t.warn } else { t.border }))
+        .cursor_pointer()
+        .hover(move |s| s.border_color(rgb(t.accent)).bg(rgb(t.surface2)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.agents.selected_analyst = Some(idx);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(ar.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_none()
+                                .child(stance_badge(t, ar.stance, failed))
+                                .child(quality_badge(t, &ar.quality)),
+                        ),
+                )
+                .child(crate::markdown::render_parsed_inline(
+                    t,
+                    &summary_preview,
+                    11.5,
+                    if failed { t.warn } else { t.muted },
+                ))
+                .when(!ar.points.is_empty(), |d| d.child(bullets))
+                .when(more_count > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(t.faint))
+                            .child(format!("+{more_count} 条更多要点")),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .w_full()
+                .pt(px(9.))
+                .border_t_1()
+                .border_color(rgb(t.border_soft))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.faint))
+                                .whitespace_nowrap()
+                                .child(format!("证据 {} 项", ar.evidence.len())),
+                        )
+                        .when(ar.missing_data > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .whitespace_nowrap()
+                                    .child(status_dot_sm(t.warn))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(t.warn))
+                                            .child(format!("缺口 {} 项", ar.missing_data)),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.accent_text))
+                        .whitespace_nowrap()
+                        .flex_none()
+                        .child("查看详情 →"),
+                ),
+        )
+}
+
+/// 专属「分析师详细结论」子页面（全宽双栏阅读体验）。
+fn analyst_detail_view(
+    t: crate::theme::Theme,
+    a: &vernier_core::domain::AgentAnalysis,
+    idx: usize,
+    cx: &mut Context<VernierApp>,
+) -> Div {
+    let report = &a.analysts[idx];
+    let failed = report.quality == "F";
+    let total = a.analysts.len();
+    let has_prev = idx > 0;
+    let has_next = idx + 1 < total;
+    let missing_details = extract_missing_details(report);
+    let traces = matching_trace_steps(a, report);
+
+    // 顶部返回与翻页导航栏
+    let nav_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .min_w(px(0.))
+                .child(
+                    btn(t, "ag-detail-back", "← 返回结论总览", false, false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.agents.selected_analyst = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    btn(t, "ag-detail-home", "返回主页", false, false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.agents.selected_analyst = None;
+                            this.agents.view = crate::state::SubPageView::Home;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(t.muted))
+                                .whitespace_nowrap()
+                                .child(format!("{} {}", a.symbol, a.name)),
+                        )
+                        .child(div().text_size(px(12.)).text_color(rgb(t.faint)).child("/"))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(report.title.clone()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .flex_none()
+                .child(
+                    btn(t, "ag-detail-prev", "← 上一位", false, !has_prev).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if idx > 0 {
+                                this.agents.selected_analyst = Some(idx - 1);
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(ro_meta_badge(t, format!("{} / {}", idx + 1, total)))
+                .child(
+                    btn(t, "ag-detail-next", "下一位 →", false, !has_next).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if idx + 1 < total {
+                                this.agents.selected_analyst = Some(idx + 1);
+                                cx.notify();
+                            }
+                        },
+                    )),
+                ),
+        );
+
+    // 快速切换栏
+    let mut quick_strip = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .flex_wrap()
+        .w_full();
+    for (i, ar) in a.analysts.iter().enumerate() {
+        let active = i == idx;
+        let dot_color = if ar.quality == "F" {
+            t.warn
+        } else {
+            match ar.stance {
+                vernier_core::domain::Stance::Bullish => t.up,
+                vernier_core::domain::Stance::Bearish => t.down,
+                _ => t.muted,
+            }
+        };
+        quick_strip = quick_strip.child(
+            div()
+                .id(eid(format!("ag-detail-tab-{i}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .bg(rgb(if active { t.accent_soft } else { t.surface }))
+                .border_1()
+                .border_color(rgb(if active { t.accent } else { t.border_soft }))
+                .cursor_pointer()
+                .hover(move |s| s.border_color(rgb(t.accent)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.agents.selected_analyst = Some(i);
+                    cx.notify();
+                }))
+                .child(status_dot_sm(dot_color))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_color(rgb(if active { t.accent_text } else { t.text }))
+                        .whitespace_nowrap()
+                        .child(ar.title.clone()),
+                ),
+        );
+    }
+
+    // 左侧主阅读区 (~68%)
+    let mut callout_bg = rgb(t.accent);
+    callout_bg.a = if t.is_dark() { 0.10 } else { 0.04 };
+    let mut points_col = div().flex().flex_col().gap(px(12.)).w_full().min_w(px(0.));
+    if report.points.is_empty() {
+        points_col = points_col.child(
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(t.faint))
+                .child("该角色未返回分条要点。"),
+        );
+    } else {
+        for p in &report.points {
+            let clean = crate::markdown::strip_list_prefix(p);
+            points_col = points_col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(10.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(t.border_soft))
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .w(px(5.))
+                            .h(px(5.))
+                            .rounded(px(99.))
+                            .bg(rgb(t.accent))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(crate::markdown::render_markdown(t, clean, 12.5)),
+                    ),
+            );
+        }
+    }
+
+    let main_card = card(t)
+        .flex_1()
+        .min_w(px(0.))
+        .p(px(20.))
+        .gap(px(16.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .flex_wrap()
+                .w_full()
+                .pb(px(12.))
+                .border_b_1()
+                .border_color(rgb(t.border_soft))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(t.text))
+                                .child(report.title.clone()),
+                        )
+                        .when(!report.role.trim().is_empty(), |d| {
+                            d.child(ro_mono_meta(t, report.role.clone()))
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .flex_none()
+                        .child(stance_badge(t, report.stance, failed))
+                        .child(quality_badge(t, &report.quality)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .min_w(px(0.))
+                .rounded(px(8.))
+                .bg(callout_bg)
+                .overflow_hidden()
+                .child(div().w(px(3.5)).flex_none().bg(rgb(if failed { t.warn } else { t.accent })))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .p(px(14.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if failed { t.warn } else { t.accent_text }))
+                                .child("核心结论"),
+                        )
+                        .child(crate::markdown::render_markdown(t, &report.summary, 13.0)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child("完整分析要点"),
+                        )
+                        .child(ro_meta_badge(t, format!("{} 条", report.points.len()))),
+                )
+                .child(points_col),
+        );
+
+    // 右侧证据与诊断栏 (~32%)
+    let mut ev_col = div().flex().flex_col().gap(px(8.)).w_full().min_w(px(0.));
+    if report.evidence.is_empty() {
+        ev_col = ev_col.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(t.faint))
+                .child("暂无引用证据记录"),
+        );
+    } else {
+        for ev in &report.evidence {
+            let (src, body) = split_evidence_source(ev);
+            ev_col = ev_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(t.surface2))
+                    .border_1()
+                    .border_color(rgb(t.border_soft))
+                    .when_some(src, |d, s| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .bg(rgb(if t.is_dark() { t.surface3 } else { t.surface }))
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(t.muted))
+                                        .child(s),
+                                ),
+                        )
+                    })
+                    .child(crate::markdown::render_inline(t, &body, 11.5, t.text)),
+            );
+        }
+    }
+
+    let mut gap_col = div().flex().flex_col().gap(px(6.)).w_full().min_w(px(0.));
+    if report.missing_data == 0 && missing_details.is_empty() {
+        gap_col = gap_col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(status_dot_sm(t.good))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.muted))
+                        .child("未发现显式数据缺口"),
+                ),
+        );
+    } else if missing_details.is_empty() {
+        gap_col = gap_col.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(t.muted))
+                .child(format!("该角色标记了 {} 处数据缺口。", report.missing_data)),
+        );
+    } else {
+        for g in &missing_details {
+            gap_col = gap_col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .mt(px(7.))
+                            .w(px(4.5))
+                            .h(px(4.5))
+                            .rounded(px(99.))
+                            .bg(rgb(t.warn))
+                            .flex_none(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(crate::markdown::render_inline(t, g, 11.5, t.text)),
+                    ),
+            );
+        }
+    }
+
+    let mut right_rail = div()
+        .flex()
+        .flex_col()
+        .gap(px(14.))
+        .w(px(360.))
+        .flex_none()
+        .child(
+            card(t)
+                .child(
+                    section_header(t, "数据支撑与证据", None)
+                        .child(ro_meta_badge(t, format!("{} 项", report.evidence.len()))),
+                )
+                .child(ev_col),
+        )
+        .child(
+            card(t)
+                .child(
+                    section_header(t, "数据缺口与限制", None).child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(rgb(t.surface2))
+                            .text_size(px(10.5))
+                            .text_color(rgb(if report.missing_data > 0 { t.warn } else { t.muted }))
+                            .child(format!("{} 处", report.missing_data)),
+                    ),
+                )
+                .child(gap_col),
+        );
+
+    if !traces.is_empty() {
+        let mut tr_col = div().flex().flex_col().gap(px(6.)).w_full().min_w(px(0.));
+        for step in traces.iter().take(12) {
+            let s_color = match step.status.as_str() {
+                "ok" => t.good,
+                "missing" | "fallback" => t.warn,
+                _ => t.muted,
+            };
+            tr_col = tr_col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .p(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(t.surface2))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.text))
+                                    .child(step.tool.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(status_dot_sm(s_color))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(s_color))
+                                            .child(step.status.clone()),
+                                    ),
+                            ),
+                    )
+                    .when(!step.detail.trim().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.muted))
+                                .child(step.detail.clone()),
+                        )
+                    }),
+            );
+        }
+        right_rail = right_rail.child(
+            card(t)
+                .child(
+                    section_header(t, "协作轨迹", None)
+                        .child(ro_meta_badge(t, format!("{} 步", traces.len()))),
+                )
+                .child(tr_col),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .w_full()
+        .min_w(px(0.))
+        .child(nav_bar)
+        .child(quick_strip)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(14.))
+                .w_full()
+                .min_w(px(0.))
+                .child(main_card)
+                .child(right_rail),
+        )
 }
 
 fn analysis_sections(
@@ -190,93 +1043,632 @@ fn analysis_sections(
     a: &vernier_core::domain::AgentAnalysis,
     elapsed_ms: Option<u64>,
     role_total: usize,
+    cx: &mut Context<VernierApp>,
 ) -> Div {
-    let mut root = div().flex().flex_col().gap(px(14.)).w_full();
+    let mut root = div().flex().flex_col().gap(px(14.)).w_full().min_w(px(0.));
     let brand = analysis_mode_brand(a);
     let grade_color = t.risk_color(&a.quality_grade);
     let total = role_total.max(a.analysts.len()).max(a.llm_roles_ok).max(1);
-    let head = card(t)
+    let (bull, bear, neutral) = stance_counts(a);
+    let vote_total = bull + bear + neutral;
+    let vote_denom = vote_total.max(1) as f32;
+    let consensus = if vote_total == 0 {
+        "--".to_string()
+    } else if bull >= bear && bull >= neutral {
+        format!("偏多 ({bull}/{vote_total})")
+    } else if bear >= bull && bear >= neutral {
+        format!("偏空 ({bear}/{vote_total})")
+    } else {
+        format!("中性 ({neutral}/{vote_total})")
+    };
+    let conf_score = match a.final_decision.confidence.as_str() {
+        "高" => 88,
+        "中" => 62,
+        "低" => 35,
+        _ => 50,
+    };
+    let (rating_cn, rating_en) = parse_rating_parts(&a.final_decision.rating);
+    let rating_color = rating_semantic_color(t, &a.final_decision.rating);
+    let (summary_clean, summary_attr) = strip_attribution(&a.final_decision.summary);
+    let show_extra_llm_note = a
+        .llm_note
+        .as_deref()
+        .map(|n| !n.trim().is_empty() && !is_duplicate_summary(&a.final_decision.summary, n))
+        .unwrap_or(false);
+
+    // ------------------------------------------------------------------ 1. 精简报告顶栏
+    let report_header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .flex_wrap()
+        .w_full()
         .child(
-            section_header(t, &format!("{} {} · 结论", a.symbol, a.name), None)
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .min_w(px(0.))
                 .child(
-                    div().flex().flex_row().items_center().gap(px(4.)).flex_wrap()
-                        .child(tag(t, format!("{} · {}", a.final_decision.rating, a.final_decision.horizon), t.accent))
-                        .child(tag(t, format!("质量 {}", a.quality_grade), grade_color))
-                        .child(tag(t, a.mode.clone(), t.muted))
-                        .child(tag(t, a.generated_at.clone(), t.muted)),
-                ),
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(t.text))
+                        .whitespace_nowrap()
+                        .child(format!("{} {}", a.symbol, a.name)),
+                )
+                .child(ro_meta_badge(t, "多智能体投研结论")),
         )
-        .child(div().flex().flex_row().gap(px(6.)).flex_wrap().w_full()
-            .child(stat(t, "最终评级", a.final_decision.rating.clone(), Some(a.final_decision.confidence.clone()), Some(t.accent)))
-            .child(stat(t, "周期", a.final_decision.horizon.clone(), None, None))
-            .child(stat(t, "分析师", format!("{} 位", a.analysts.len()), Some(format!("质量 {}", a.quality_grade)), Some(grade_color)))
-            .child(stat(t, &format!("{brand} 角色"), format!("{}/{}", a.llm_roles_ok, total), None, None)))
-        .child(agent_metrics(t, Some(a), elapsed_ms))
-        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text)).child(a.final_decision.summary.clone()))
-        .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child(a.final_decision.thesis.clone()))
-        .when_some(a.llm_note.clone(), |d, n| d.child(banner(t, &format!("综合裁决：{}", n), t.accent)))
-        .child({ let mut v = div().flex().flex_row().gap(px(5.)).flex_wrap(); for s in &a.final_decision.strategic_actions { v = v.child(tag(t, s, t.accent)); } v })
-        .child({ let mut v = div().flex().flex_row().gap(px(5.)).flex_wrap(); for r in &a.final_decision.risk_alerts { v = v.child(tag(t, r, t.warn)); } v });
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.faint))
+                        .child(format!("{} · {}", a.mode, a.generated_at)),
+                )
+                .child(quality_badge(t, &a.quality_grade)),
+        );
+
+    // ------------------------------------------------------------------ 2. 决策摘要 Hero 条
+    let hero_left = div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(6.))
+        .w(px(236.))
+        .flex_none()
+        .pr(px(16.))
+        .border_r_1()
+        .border_color(rgb(t.border_soft))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(t.muted))
+                .child("最终评级"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(26.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(rating_color))
+                        .child(rating_cn),
+                )
+                .when_some(rating_en, |d, en| {
+                    d.child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.faint))
+                            .child(en),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .flex_wrap()
+                .text_size(px(11.5))
+                .text_color(rgb(t.muted))
+                .child(format!("置信度 {} · {}", a.final_decision.confidence, conf_score))
+                .child(div().text_color(rgb(t.faint)).child("·"))
+                .child(format!("共识 {consensus}")),
+        );
+
+    let mini_vote_bar = div()
+        .flex()
+        .flex_row()
+        .w(px(96.))
+        .h(px(4.))
+        .rounded(px(99.))
+        .overflow_hidden()
+        .bg(rgb(t.surface3))
+        .when(bull > 0, |d| d.child(div().h_full().w(gpui::relative(bull as f32 / vote_denom)).bg(rgb(t.up))))
+        .when(neutral > 0, |d| d.child(div().h_full().w(gpui::relative(neutral as f32 / vote_denom)).bg(rgb(t.muted))))
+        .when(bear > 0, |d| d.child(div().h_full().w(gpui::relative(bear as f32 / vote_denom)).bg(rgb(t.down))));
+
+    let metrics_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(14.))
+        .flex_wrap()
+        .w_full()
+        .child(compact_metric_col(
+            t,
+            "投票分布",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .whitespace_nowrap()
+                        .child(format!("多 {bull} / 中 {neutral} / 空 {bear}")),
+                )
+                .child(mini_vote_bar),
+        ))
+        .child(v_sep(t))
+        .child(compact_metric_col(
+            t,
+            &format!("{brand} 角色"),
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(t.text))
+                .whitespace_nowrap()
+                .child(format!("{}/{}", a.llm_roles_ok, total)),
+        ))
+        .child(v_sep(t))
+        .child(compact_metric_col(
+            t,
+            "数据质量",
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(status_dot_sm(grade_color))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .whitespace_nowrap()
+                        .child(format!("{} 级", a.quality_grade)),
+                ),
+        ))
+        .child(v_sep(t))
+        .child(compact_metric_col(
+            t,
+            if elapsed_ms.is_some() { "耗时" } else { "归档战绩" },
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(status_dot_sm(t.good))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .whitespace_nowrap()
+                        .child(
+                            elapsed_ms
+                                .map(|ms| format!("{:.1}s", ms as f64 / 1000.0))
+                                .unwrap_or_else(|| "已记录".into()),
+                        ),
+                ),
+        ));
+
+    let hero_right = div()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .gap(px(12.))
+        .flex_1()
+        .min_w(px(0.))
+        .pl(px(16.))
+        .child(metrics_row)
+        .when(!a.final_decision.horizon.trim().is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .pt(px(10.))
+                    .border_t_1()
+                    .border_color(rgb(t.border_soft))
+                    .child(ro_meta_badge(t, "节奏建议"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(crate::markdown::render_inline(
+                                t,
+                                &a.final_decision.horizon,
+                                12.5,
+                                t.text,
+                            )),
+                    ),
+            )
+        });
+
+    let hero_strip = div()
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .w_full()
+        .min_w(px(0.))
+        .p(px(16.))
+        .rounded(px(10.))
+        .bg(rgb(t.surface2))
+        .border_1()
+        .border_color(rgb(t.border_soft))
+        .child(hero_left)
+        .child(hero_right);
+
+    // ------------------------------------------------------------------ 3. 核心结论 + 综合依据（去重 + Markdown）
+    let mut callout_bg = rgb(t.accent);
+    callout_bg.a = if t.is_dark() { 0.10 } else { 0.04 };
+    let core_callout = div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(8.))
+        .bg(callout_bg)
+        .overflow_hidden()
+        .child(div().w(px(3.5)).flex_none().bg(rgb(t.accent)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(14.))
+                .py(px(11.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.accent_text))
+                                .child("核心结论"),
+                        )
+                        .when_some(summary_attr, |d, attr| {
+                            d.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(t.faint))
+                                    .child(attr),
+                            )
+                        }),
+                )
+                .child(crate::markdown::render_markdown(t, &summary_clean, 13.0)),
+        );
+
+    let extra_note_el = if show_extra_llm_note {
+        a.llm_note.as_deref().map(|n| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .w_full()
+                .min_w(px(0.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(t.surface2))
+                .border_1()
+                .border_color(rgb(t.border_soft))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.muted))
+                        .child("综合裁决补充"),
+                )
+                .child(crate::markdown::render_markdown(t, n, 12.0))
+        })
+    } else {
+        None
+    };
+
+    let thesis_block = (!a.final_decision.thesis.trim().is_empty()).then(|| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .w_full()
+            .min_w(px(0.))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.muted))
+                    .child("综合分析依据"),
+            )
+            .child(crate::markdown::render_markdown(
+                t,
+                &a.final_decision.thesis,
+                12.5,
+            ))
+    });
+
+    // ------------------------------------------------------------------ 4. 双栏操作与风险矩阵
+    let build_matrix_col = |title: &str, dot_color: u32, items: &[String]| -> Div {
+        let mut list = div().flex().flex_col().gap(px(8.)).w_full().min_w(px(0.));
+        if items.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.faint))
+                    .child("暂无记录"),
+            );
+        } else {
+            for item in items {
+                let clean = crate::markdown::strip_list_prefix(item);
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .mt(px(7.))
+                                .w(px(4.5))
+                                .h(px(4.5))
+                                .rounded(px(99.))
+                                .bg(rgb(dot_color))
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(crate::markdown::render_inline(t, clean, 12.0, t.text)),
+                        ),
+                );
+            }
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_w(px(0.))
+            .p(px(14.))
+            .rounded(px(9.))
+            .bg(rgb(t.surface))
+            .border_1()
+            .border_color(rgb(t.border_soft))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(status_dot_sm(dot_color))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child(title.to_string()),
+                    ),
+            )
+            .child(list)
+    };
+
+    let matrix = (!a.final_decision.strategic_actions.is_empty()
+        || !a.final_decision.risk_alerts.is_empty())
+    .then(|| {
+        div()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap(px(12.))
+            .w_full()
+            .min_w(px(0.))
+            .child(build_matrix_col(
+                "操作与观察条件",
+                t.accent,
+                &a.final_decision.strategic_actions,
+            ))
+            .child(build_matrix_col(
+                "核心风险与数据缺口",
+                t.warn,
+                &a.final_decision.risk_alerts,
+            ))
+    });
+
+    let head = card(t)
+        .p(px(18.))
+        .gap(px(14.))
+        .child(report_header)
+        .child(hero_strip)
+        .child(core_callout)
+        .when_some(extra_note_el, |d, el| d.child(el))
+        .when_some(thesis_block, |d, el| d.child(el))
+        .when_some(matrix, |d, el| d.child(el));
     root = root.child(head);
 
-    let mut grid = div().flex().flex_row().gap(px(10.)).flex_wrap().w_full();
+    // ------------------------------------------------------------------ 分析师观点：舒展 3 列可点击卡片网格
+    let mut analysts_body = div().flex().flex_col().gap(px(12.)).w_full().min_w(px(0.));
     if a.analysts.is_empty() {
-        grid = grid.child(empty_state(t, "没有可显示的角色报告（可能全部角色失败，详见质量与记录）"));
-    }
-    for ar in &a.analysts {
-        let stance_color = match ar.stance { vernier_core::domain::Stance::Bullish => t.up, vernier_core::domain::Stance::Bearish => t.down, _ => t.muted };
-        let failed = ar.quality == "F";
-        let mut pts = div().flex().flex_col().gap(px(3.)).w_full();
-        for p in &ar.points {
-            pts = pts.child(div().flex().flex_row().items_start().gap(px(5.)).w_full()
-                .child(div().mt(px(4.)).w(px(3.)).h(px(3.)).flex_none().rounded(px(99.)).bg(rgb(t.faint)))
-                .child(div().flex_1().text_size(px(11.)).text_color(rgb(t.text)).child(p.clone())));
+        analysts_body = analysts_body.child(empty_state(
+            t,
+            "没有可显示的角色报告（可能全部角色失败，详见质量与记录）",
+        ));
+    } else {
+        for chunk_start in (0..a.analysts.len()).step_by(3) {
+            let chunk_end = (chunk_start + 3).min(a.analysts.len());
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(px(12.))
+                .w_full()
+                .min_w(px(0.));
+            for idx in chunk_start..chunk_end {
+                row = row.child(analyst_overview_card(t, idx, &a.analysts[idx], cx));
+            }
+            for _ in chunk_end..(chunk_start + 3) {
+                row = row.child(div().flex_1().min_w(px(0.)));
+            }
+            analysts_body = analysts_body.child(row);
         }
-        let mut ev = div().flex().flex_row().gap(px(4.)).flex_wrap();
-        for e in ar.evidence.iter().take(3) { ev = ev.child(tag(t, e, t.muted)); }
-        grid = grid.child(
-            card(t).flex_1().min_w(px(340.)).max_w(px(420.))
-                .when(failed, |d| d.border_color(rgb(t.warn)))
-                .child(div().flex().flex_row().items_center().justify_between().gap(px(6.)).w_full()
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(ar.title.clone()))
-                    .child(div().flex().flex_row().gap(px(4.)).child(tag(t, if failed { "失败" } else { ar.stance.label() }, if failed { t.warn } else { stance_color })).child(tag(t, format!("质量 {}", ar.quality), t.risk_color(&ar.quality)))))
-                .child(div().text_size(px(11.5)).text_color(rgb(if failed { t.warn } else { t.muted })).child(ar.summary.clone()))
-                .child(pts)
-                .when(!ar.evidence.is_empty(), |d| d.child(ev))
-                .when(ar.missing_data > 0, |d| d.child(tag(t, format!("数据缺口 {}", ar.missing_data), t.warn))),
+    }
+    root = root.child(
+        card(t)
+            .p(px(18.))
+            .gap(px(12.))
+            .child(
+                section_header(t, "分析师观点", Some("点击任意卡片查看完整分析结论、证据与缺口"))
+                    .child(ro_meta_badge(t, format!("{} 位", a.analysts.len()))),
+            )
+            .child(analysts_body),
+    );
+
+    // ------------------------------------------------------------------ 多空辩论 / 三方风控（Markdown 渲染）
+    let mut debate = div().flex().flex_col().gap(px(10.)).w_full().min_w(px(0.));
+    for d in &a.debate {
+        let c = match d.stance {
+            vernier_core::domain::Stance::Bullish => t.up,
+            vernier_core::domain::Stance::Bearish => t.down,
+            _ => t.muted,
+        };
+        debate = debate.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(9.))
+                .items_start()
+                .w_full()
+                .min_w(px(0.))
+                .child(tag(t, format!("R{} · {}", d.round, d.speaker), c))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(crate::markdown::render_markdown(t, &d.content, 12.0)),
+                ),
         );
     }
-    root = root.child(card(t).child(section_header(t, "分析师观点", None).child(tag(t, format!("{} 位", a.analysts.len()), t.accent))).child(grid));
-
-    let mut debate = div().flex().flex_col().gap(px(6.)).w_full();
-    for d in &a.debate {
-        let c = match d.stance { vernier_core::domain::Stance::Bullish => t.up, vernier_core::domain::Stance::Bearish => t.down, _ => t.muted };
-        debate = debate.child(div().flex().flex_row().gap(px(8.)).items_start().w_full().child(tag(t, format!("R{} · {}", d.round, d.speaker), c)).child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).line_height(px(18.)).text_color(rgb(t.text)).child(d.content.clone())));
-    }
-    let mut risk = div().flex().flex_col().gap(px(6.)).w_full();
+    let mut risk = div().flex().flex_col().gap(px(10.)).w_full().min_w(px(0.));
     for d in &a.risk_debate {
-        let c = match d.stance { vernier_core::domain::Stance::Bullish => t.up, vernier_core::domain::Stance::Bearish => t.down, _ => t.muted };
-        risk = risk.child(div().flex().flex_row().gap(px(8.)).items_start().w_full().child(tag(t, &d.speaker, c)).child(div().flex_1().min_w(px(0.)).text_size(px(11.5)).line_height(px(18.)).text_color(rgb(t.text)).child(d.content.clone())));
+        let c = match d.stance {
+            vernier_core::domain::Stance::Bullish => t.up,
+            vernier_core::domain::Stance::Bearish => t.down,
+            _ => t.muted,
+        };
+        risk = risk.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(9.))
+                .items_start()
+                .w_full()
+                .min_w(px(0.))
+                .child(tag(t, &d.speaker, c))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(crate::markdown::render_markdown(t, &d.content, 12.0)),
+                ),
+        );
     }
-    root = root.child(div().flex().flex_row().flex_wrap().gap(px(14.)).items_start().w_full()
-        .child(card(t).flex_1().min_w(px(380.)).child(section_header(t, "多空辩论", None)).child(debate))
-        .child(card(t).flex_1().min_w(px(380.)).child(section_header(t, "三方风控", None)).child(risk)));
+    root = root.child(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(14.))
+            .items_start()
+            .w_full()
+            .child(card(t).flex_1().min_w(px(380.)).child(section_header(t, "多空辩论", None)).child(debate))
+            .child(card(t).flex_1().min_w(px(380.)).child(section_header(t, "三方风控", None)).child(risk)),
+    );
 
     let ver = |title: &str, v: &Option<vernier_core::domain::Verdict>| -> Div {
         let mut c = card(t).flex_1().min_w(px(340.)).child(section_header(t, title, None));
         if let Some(v) = v {
-            c = c.child(div().flex().flex_row().items_center().gap(px(6.)).child(tag(t, &v.rating, t.accent)).child(tag(t, &v.confidence, t.muted)))
-                .child(div().text_size(px(12.)).text_color(rgb(t.text)).child(v.summary.clone()))
-                .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child(v.thesis.clone()));
-            for s in &v.strategic_actions { c = c.child(div().text_size(px(11.)).text_color(rgb(t.text)).child(format!("▸ {}", s))); }
-            for r in &v.risk_alerts { c = c.child(div().text_size(px(11.)).text_color(rgb(t.up)).child(format!("▲ {}", r))); }
+            c = c
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(ro_meta_badge(t, v.rating.clone()))
+                        .child(ro_meta_badge(t, v.confidence.clone())),
+                )
+                .child(crate::markdown::render_markdown(t, &v.summary, 12.0))
+                .when(!v.thesis.trim().is_empty(), |d| {
+                    d.child(crate::markdown::render_markdown(t, &v.thesis, 11.5))
+                });
+            for s in &v.strategic_actions {
+                c = c.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(7.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(div().mt(px(7.)).w(px(4.)).h(px(4.)).rounded(px(99.)).bg(rgb(t.accent)).flex_none())
+                        .child(div().flex_1().min_w(px(0.)).child(crate::markdown::render_inline(t, crate::markdown::strip_list_prefix(s), 11.5, t.text))),
+                );
+            }
+            for r in &v.risk_alerts {
+                c = c.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(7.))
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(div().mt(px(7.)).w(px(4.)).h(px(4.)).rounded(px(99.)).bg(rgb(t.warn)).flex_none())
+                        .child(div().flex_1().min_w(px(0.)).child(crate::markdown::render_inline(t, crate::markdown::strip_list_prefix(r), 11.5, t.text))),
+                );
+            }
         }
         c
     };
-    root = root.child(div().flex().flex_row().flex_wrap().gap(px(14.)).items_start().w_full().child(ver("研究经理", &a.research_plan)).child(ver("交易员提案", &a.trader)));
+    root = root.child(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(14.))
+            .items_start()
+            .w_full()
+            .child(ver("研究经理", &a.research_plan))
+            .child(ver("交易员提案", &a.trader)),
+    );
     if !a.quality_notes.is_empty() {
-        let mut qn = div().flex().flex_col().gap(px(2.)).w_full();
-        for n in &a.quality_notes { qn = qn.child(div().text_size(px(11.)).text_color(rgb(t.muted)).child(format!("· {}", n))); }
+        let mut qn = div().flex().flex_col().gap(px(3.)).w_full();
+        for n in &a.quality_notes {
+            qn = qn.child(crate::markdown::render_inline(t, &format!("· {n}"), 11.0, t.muted));
+        }
         root = root.child(card(t).child(section_header(t, "质量与记录", None)).child(qn));
     }
     if !a.trace.is_empty() {
@@ -292,7 +1684,7 @@ fn analysis_sections(
             ];
             rows = rows.child(table_row(t, &cells, i % 2 == 1));
         }
-        root = root.child(card(t).child(section_header(t, "工具调用轨迹", Some("真实数据源与阶段状态 · 历史决策反思与知识库片段作为记忆注入")).child(tag(t, format!("{} 步", a.trace.len()), t.accent))).child(rows));
+        root = root.child(card(t).child(section_header(t, "工具调用轨迹", None).child(ro_meta_badge(t, format!("{} 步", a.trace.len())))).child(rows));
     }
     root
 }
@@ -389,9 +1781,209 @@ fn team_trace_box(t: crate::theme::Theme, lines: &[String]) -> Div {
     box_el
 }
 
+fn agents_history_card(
+    t: crate::theme::Theme,
+    history: &[vernier_core::domain::AgentAnalysis],
+    cx: &mut Context<VernierApp>,
+) -> Div {
+    let mut list = div().flex().flex_col().gap(px(6.)).w_full().min_w(px(0.));
+    if history.is_empty() {
+        list = list.child(empty_state(
+            t,
+            "暂无历史调研记录；在上方配置目标标的与团队后点击「开始团队分析」。",
+        ));
+    } else {
+        for (i, h) in history.iter().enumerate() {
+            let a = h.clone();
+            let (rating_cn, _) = parse_rating_parts(&h.final_decision.rating);
+            let rating_color = rating_semantic_color(t, &h.final_decision.rating);
+            let rating_bg = if rating_color == t.up {
+                t.up_soft
+            } else if rating_color == t.down {
+                t.down_soft
+            } else {
+                t.surface
+            };
+            list = list.child(
+                div()
+                    .id(eid(format!("ag-hist-row-{i}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .w_full()
+                    .min_w(px(0.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(t.surface2))
+                    .border_1()
+                    .border_color(rgb(t.border_soft))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(rgb(t.accent)).bg(rgb(t.surface3)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.agents.analysis = Some(a.clone());
+                        this.agents.elapsed_ms = None;
+                        this.agents.selected_analyst = None;
+                        this.agents.view = crate::state::SubPageView::Report;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .whitespace_nowrap()
+                                    .child(h.symbol.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .whitespace_nowrap()
+                                    .child(h.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(rating_bg))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(rating_color))
+                                    .whitespace_nowrap()
+                                    .child(rating_cn),
+                            )
+                            .child(quality_badge(t, &h.quality_grade))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(11.))
+                                    .text_color(rgb(t.faint))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(h.mode.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.))
+                            .flex_none()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(t.faint))
+                                    .whitespace_nowrap()
+                                    .child(h.generated_at.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.accent_text))
+                                    .whitespace_nowrap()
+                                    .child("查看报告 →"),
+                            ),
+                    ),
+            );
+        }
+    }
+
+    card(t)
+        .p(px(18.))
+        .gap(px(12.))
+        .child(
+            section_header(t, "历史调研记录", Some("点击任意记录进入完整结论报告"))
+                .child(ro_meta_badge(t, format!("{} 份", history.len()))),
+        )
+        .child(list)
+}
+
+fn agents_report_nav_bar(
+    t: crate::theme::Theme,
+    a: &vernier_core::domain::AgentAnalysis,
+    cx: &mut Context<VernierApp>,
+) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .min_w(px(0.))
+                .child(
+                    btn(t, "ag-back-home", "← 返回多智能体主页", false, false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.agents.view = crate::state::SubPageView::Home;
+                            this.agents.selected_analyst = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(t.muted))
+                                .whitespace_nowrap()
+                                .child("多智能体"),
+                        )
+                        .child(div().text_size(px(12.)).text_color(rgb(t.faint)).child("/"))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(format!("{} {}", a.symbol, a.name)),
+                        ),
+                ),
+        )
+        .child(
+            btn(t, "ag-new-research", "+ 发起新调研", true, false).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    this.agents.view = crate::state::SubPageView::Home;
+                    this.agents.selected_analyst = None;
+                    cx.notify();
+                },
+            )),
+        )
+}
+
 impl VernierApp {
     fn page_agents_dsh(&mut self, t: crate::theme::Theme, cx: &mut Context<Self>) -> Div {
-        let mut root = div().flex().flex_col().gap(px(14.)).w_full();
+        let mut root = div().flex().flex_col().gap(px(14.)).w_full().min_w(px(0.));
         let dsh_model_ready = crate::dsh_ui::model_ready(&self.settings);
         let model_label = self.settings.agent_dsh().selection_label();
         let teams = self.dsh.teams.clone();
@@ -420,233 +2012,40 @@ impl VernierApp {
         let perf = self.agents.perf.clone();
         let elapsed_ms = self.agents.elapsed_ms;
 
-        let mut controls = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .flex_wrap()
-            .child(div().w(px(120.)).child(self.agents_input.clone()))
-            .child(tag(
-                t,
-                if dsh_model_ready {
-                    format!("DSH {model_label}")
-                } else {
-                    "DSH 模型未就绪".to_string()
-                },
-                if dsh_model_ready { t.accent } else { t.warn },
-            ));
+        // ---------------------------------------------------------------- 运行中视图
         if let Some(b) = &busy {
             let cancel_requested = b.cancel_requested;
-            controls = controls.child(
-                btn_icon(
-                    t,
-                    "ag-dsh-stop",
-                    Icon::Stop,
-                    if cancel_requested { "取消中…" } else { "停止" },
-                    false,
-                    cancel_requested,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_stop_team(cx))),
-            );
-        } else {
-            controls = controls.child(
-                btn(t, "ag-run", "运行团队分析", true, false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_agents(cx))),
-            );
-        }
-        controls = controls.child(
-            chip_btn(t, "ag-dsh-assets", "团队与角色", false)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_open_assets(cx))),
-        );
-        root = root.child(page_title(t, "多智能体", "DSH 本地团队 · 自定义角色协作（独立开关已开启）", Some(controls)));
+            let stop_ctrl = btn_icon(
+                t,
+                "ag-dsh-stop",
+                Icon::Stop,
+                if cancel_requested { "取消中…" } else { "停止" },
+                false,
+                cancel_requested,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_stop_team(cx)));
+            root = root.child(page_title(t, "多智能体", "DSH 本地团队协作", Some(div().child(stop_ctrl))));
 
-        if let Some(err) = server_error.clone() {
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .w_full()
-                    .child(div().flex_1().min_w(px(0.)).child(banner(
-                        t,
-                        &format!("DSH 本地运行时启动失败：{err}（仅回环监听；不会回退到付费 API）"),
-                        t.up,
-                    )))
-                    .child(
-                        btn(t, "ag-dsh-retry", "重试启动", false, false)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_dsh_server(cx))),
-                    ),
-            );
-        } else if !server_ready {
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .w_full()
-                    .child(div().flex_1().min_w(px(0.)).child(banner(
-                        t,
-                        "DSH 本地运行时未启动；请点击重试启动（不会回退到付费 API）。",
-                        t.warn,
-                    )))
-                    .child(
-                        btn(t, "ag-dsh-retry", "重试启动", false, false)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_dsh_server(cx))),
-                    ),
-            );
-        }
-        if !dsh_model_ready {
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .w_full()
-                    .child(div().flex_1().min_w(px(0.)).child(banner(t, &default_team_model_not_ready_message(), t.warn)))
-                    .child(
-                        btn(t, "ag-dsh-go-settings", "去设置", false, false).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
-                                this.settings_state.tab = 4;
-                                this.navigate(Page::Settings, cx);
-                            },
-                        )),
-                    ),
-            );
-        }
-        if let Some(e) = &team_error {
-            root = root.child(banner(t, e, t.warn));
-        }
-        if let Some(n) = &team_notice {
-            root = root.child(banner(t, n, t.accent));
-        }
-        root = root.child(banner(
-            t,
-            "隐私提示：DSH 团队可通过授权工具读取本地知识库与记忆，相关内容可能随工具结果发送给 DSH 模型；外部资讯与工具结果均视为不可信数据。",
-            t.warn,
-        ));
-
-        // 自定义团队选择
-        let mut selector = card(t).child(
-            section_header(t, "自定义团队", Some("运行前按角色 ID 去重并快照；进度分母仅含本次所选角色"))
-                .child(tag(t, format!("{} 个团队", teams.len()), t.muted)),
-        );
-        if teams.is_empty() {
-            selector = selector.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .w_full()
-                    .child(div().flex_1().min_w(px(0.)).child(empty_state(t, "暂无团队资产；请到「助理与资产 → 团队」新建自定义团队或重置默认团队。")))
-                    .child(
-                        btn(t, "ag-dsh-edit-team-empty", "编辑团队资产", true, false)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_open_assets(cx))),
-                    ),
-            );
-        } else {
-            let mut chips = div().flex().flex_row().items_center().gap(px(5.)).flex_wrap().w_full();
-            for team in &teams {
-                let id = team.id.clone();
-                let name = if team.name.trim().is_empty() { team.id.clone() } else { team.name.clone() };
-                let count = dedup_role_count(&team.subagents);
-                let active = team.id == selected_team_id;
-                chips = chips.child(
-                    chip_btn(t, eid(format!("ag-team-{}", team.id)), format!("{name} · {count} 位角色"), active)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_select_team(id.clone(), cx))),
-                );
-            }
-            selector = selector.child(chips);
-        }
-        if let Some(team) = &selected_team {
-            let name = if team.name.trim().is_empty() { team.id.clone() } else { team.name.clone() };
-            let mut info = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .w_full()
-                .p(px(8.))
-                .rounded(px(8.))
-                .bg(rgb(t.surface2))
-                .border_1()
-                .border_color(rgb(t.border_soft))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.))
-                        .flex_wrap()
-                        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(format!("{name} · {}", team.id)))
-                        .child(tag(t, format!("{} 位角色（去重后）", team_roles.len()), t.accent))
-                        .child(tag(t, format!("主控工具 {} 项", team.tools.len()), t.muted))
-                        .when_some(team.model.clone(), |d, m| d.child(tag(t, format!("主控模型偏好 {m}"), t.muted)))
-                        .child(tag(t, format!("主控技能 {} 项", team.skills.len()), t.muted)),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(16.))
-                        .text_color(rgb(t.muted))
-                        .child(format!("主控方法与规则：{}", truncate_ui(&team.body, 160))),
-                );
-            let mut roles_row = div().flex().flex_row().items_center().gap(px(4.)).flex_wrap().w_full();
-            if team_roles.is_empty() {
-                roles_row = roles_row.child(tag(t, "未选择角色：请到团队资产中勾选任意子代理角色", t.warn));
-            }
-            for (id, role_name) in &team_roles {
-                let label = if role_name == id { id.clone() } else { format!("{role_name} ({id})") };
-                roles_row = roles_row.child(tag(t, label, t.muted));
-            }
-            info = info.child(roles_row);
-            selector = selector.child(info);
-        }
-        root = root.child(selector);
-
-        // 历史分析（与归档共享 agents.json）
-        if !history.is_empty() && busy.is_none() {
-            let mut hist = tab_bar(t);
-            for (i, h) in history.iter().take(8).enumerate() {
-                let a = h.clone();
-                let active = analysis
-                    .as_ref()
-                    .map(|x| x.symbol == h.symbol && x.generated_at == h.generated_at)
-                    .unwrap_or(false);
-                let label = format!("{} {} · {}", h.symbol, h.name, h.generated_at.get(5..16).unwrap_or(""));
-                hist = hist.child(tab_btn(t, eid(format!("ag-hist-{i}")), label, active).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.agents.analysis = Some(a.clone());
-                    this.agents.elapsed_ms = None;
-                    cx.notify();
-                })));
-            }
-            root = root.child(card(t).child(section_header(t, "历史分析", None).child(tag(t, format!("{} 份", history.len()), t.muted))).child(hist));
-        }
-
-        if let Some(b) = &busy {
-            let mut live = card(t).child(
+            let mut live = card(t).p(px(18.)).child(
                 section_header(
                     t,
                     &format!("DSH 团队运行中 · {}", b.symbol),
-                    Some("实时子代理进度 / 工具 / 取消；取消或过期结果不归档"),
+                    Some("实时子代理进度、工具调用与取消状态"),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.))
+                        .gap(px(6.))
                         .flex_wrap()
-                        .child(tag(t, format!("团队 {}", b.team_name), t.accent))
+                        .child(ro_meta_badge(t, format!("团队 {}", b.team_name)))
                         .child(tag(
                             t,
                             if b.cancel_requested { "取消中…" } else { "运行中" },
                             if b.cancel_requested { t.warn } else { t.accent },
                         ))
-                        .when(b.failed > 0, |d| d.child(tag(t, format!("失败 {}（错误单列）", b.failed), t.up))),
+                        .when(b.failed > 0, |d| d.child(tag(t, format!("失败 {}", b.failed), t.up))),
                 ),
             );
             let total = b.roles.len().max(1) as f32;
@@ -672,7 +2071,7 @@ impl VernierApp {
                     .gap(px(6.))
                     .flex_wrap()
                     .w_full()
-                    .child(stat(t, "进度", format!("{}/{}", b.processed, b.roles.len()), Some("终态已处理 / 所选去重角色".into()), None))
+                    .child(stat(t, "进度", format!("{}/{}", b.processed, b.roles.len()), Some("已完成 / 所选角色".into()), None))
                     .child(stat(t, "失败角色", format!("{}", b.failed), Some("错误单列".into()), Some(if b.failed > 0 { t.up } else { t.muted })))
                     .child(stat(t, "耗时", format!("{}s", b.elapsed_secs), None, None))
                     .child(stat(t, "最新工具", b.tools.last().cloned().unwrap_or_else(|| "--".into()), None, None)),
@@ -706,32 +2105,29 @@ impl VernierApp {
                 }
                 role_grid = role_grid.child(card_el);
             }
-            if b.roles.is_empty() {
-                role_grid = role_grid.child(empty_state(t, "没有角色进度"));
-            }
             live = live.child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .w_full()
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(5.))
-                            .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.muted)).child("子代理进度"))
-                            .child(tag(t, format!("{} 位角色", b.roles.len()), t.muted)),
+                            .gap(px(6.))
+                            .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.muted)).child("子代理进度"))
+                            .child(ro_meta_badge(t, format!("{} 位", b.roles.len()))),
                     )
                     .child(role_grid),
             );
 
             if !b.tools.is_empty() {
                 let mut tool_row = div().flex().flex_row().items_center().gap(px(4.)).flex_wrap().w_full()
-                    .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child("已调用工具 / 技能："));
+                    .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child("已调用工具："));
                 for tool in &b.tools {
-                    tool_row = tool_row.child(tag(t, tool.clone(), t.accent));
+                    tool_row = tool_row.child(ro_meta_badge(t, tool.clone()));
                 }
                 live = live.child(tool_row);
             }
@@ -744,7 +2140,7 @@ impl VernierApp {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(t.warn))
-                            .child(format!("{} ({})：{}", role.name, role.id, role.detail.clone().unwrap_or_else(|| "角色失败（未提供原因）".into()))),
+                            .child(format!("{} ({})：{}", role.name, role.id, role.detail.clone().unwrap_or_else(|| "角色失败".into()))),
                     );
                 }
                 live = live.child(err_box);
@@ -755,12 +2151,12 @@ impl VernierApp {
                     div()
                         .w_full()
                         .min_w(px(0.))
-                        .p(px(9.))
+                        .p(px(10.))
                         .rounded(px(8.))
                         .bg(rgb(t.surface2))
                         .border_1()
                         .border_color(rgb(t.border_soft))
-                        .child(markdown_view(t, eid("ag-dsh-live-answer"), b.answer.clone())),
+                        .child(crate::markdown::render_markdown(t, &b.answer, 12.5)),
                 );
             }
             let recent_trace: Vec<String> = if b.trace.len() > 12 {
@@ -768,114 +2164,362 @@ impl VernierApp {
             } else {
                 b.trace.clone()
             };
-            live = live.child(div().flex().flex_col().gap(px(3.)).w_full()
-                .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child("实时轨迹（脱敏）"))
-                .child(team_trace_box(t, &recent_trace)));
-            root = root.child(live);
-        } else if analysis.is_none() {
-            let role_count = team_roles.len();
-            let team_label = selected_team
-                .as_ref()
-                .map(|x| if x.name.trim().is_empty() { x.id.clone() } else { x.name.clone() })
-                .unwrap_or_else(|| "未选择团队".into());
-            let onboard = card(t).w_full()
-                .child(
-                    section_header(t, "DSH 团队协作流程", None).child(
+            live = live.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .w_full()
+                    .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child("实时轨迹"))
+                    .child(team_trace_box(t, &recent_trace)),
+            );
+            return root.child(live);
+        }
+
+        // ---------------------------------------------------------------- 报告详情页 / 分析师详情页
+        if self.agents.view == crate::state::SubPageView::Report {
+            if let Some(a) = &analysis {
+                if let Some(idx) = self.agents.selected_analyst.filter(|&i| i < a.analysts.len()) {
+                    return root.child(analyst_detail_view(t, a, idx, cx));
+                }
+                let total = a.analysts.len().max(a.llm_roles_ok).max(1);
+                return root
+                    .child(agents_report_nav_bar(t, a, cx))
+                    .when_some(team_notice.clone(), |d, n| d.child(banner(t, &n, t.accent)))
+                    .child(analysis_sections(t, a, elapsed_ms, total, cx));
+            }
+            self.agents.view = crate::state::SubPageView::Home;
+            self.agents.selected_analyst = None;
+        }
+
+        // ---------------------------------------------------------------- 功能主页（Home）
+        let header_right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .flex_wrap()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(status_dot_sm(if dsh_model_ready && server_ready {
+                        t.good
+                    } else {
+                        t.warn
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted))
+                            .whitespace_nowrap()
+                            .child(if dsh_model_ready {
+                                format!("DSH {model_label}")
+                            } else {
+                                "DSH 未就绪".to_string()
+                            }),
+                    ),
+            )
+            .child(
+                btn(t, "ag-dsh-assets", "管理团队与角色", false, false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_open_assets(cx))),
+            );
+        root = root.child(page_title(t, "多智能体", "DSH 本地团队协作", Some(header_right)));
+
+        if let Some(err) = server_error.clone() {
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .child(div().flex_1().min_w(px(0.)).child(banner(
+                        t,
+                        &format!("DSH 本地运行时启动失败：{err}"),
+                        t.up,
+                    )))
+                    .child(
+                        btn(t, "ag-dsh-retry", "重试启动", false, false)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_dsh_server(cx))),
+                    ),
+            );
+        } else if !server_ready {
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .child(div().flex_1().min_w(px(0.)).child(banner(
+                        t,
+                        "DSH 本地运行时未启动，请重试启动。",
+                        t.warn,
+                    )))
+                    .child(
+                        btn(t, "ag-dsh-retry", "重试启动", false, false)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_dsh_server(cx))),
+                    ),
+            );
+        }
+        if !dsh_model_ready {
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .child(div().flex_1().min_w(px(0.)).child(banner(t, &default_team_model_not_ready_message(), t.warn)))
+                    .child(
+                        btn(t, "ag-dsh-go-settings", "去设置", false, false).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.settings_state.tab = 4;
+                                this.navigate(Page::Settings, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+        if let Some(e) = &team_error {
+            root = root.child(banner(t, e, t.warn));
+        }
+        if let Some(n) = &team_notice {
+            root = root.child(banner(t, n, t.accent));
+        }
+
+        // 主卡片：新一轮团队调研配置
+        let quick_fill = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .child(div().text_size(px(11.)).text_color(rgb(t.faint)).child("快捷填充："))
+            .child(chip_btn(t, "ag-fill-600519", "600519 贵州茅台", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.agents_input.update(cx, |i, cx| i.set_text("600519", cx));
+                cx.notify();
+            })))
+            .child(chip_btn(t, "ag-fill-300750", "300750 宁德时代", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.agents_input.update(cx, |i, cx| i.set_text("300750", cx));
+                cx.notify();
+            })))
+            .child(chip_btn(t, "ag-fill-002594", "002594 比亚迪", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.agents_input.update(cx, |i, cx| i.set_text("002594", cx));
+                cx.notify();
+            })));
+
+        let mut team_section = div().flex().flex_col().gap(px(8.)).w_full();
+        if teams.is_empty() {
+            team_section = team_section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .w_full()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(rgb(t.surface2))
+                    .child(div().flex_1().text_size(px(12.)).text_color(rgb(t.muted)).child("暂无可用团队，请先在「助理与资产 → 团队」中新建或重置默认团队。"))
+                    .child(
+                        btn(t, "ag-dsh-edit-team-empty", "编辑团队资产", false, false)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_open_assets(cx))),
+                    ),
+            );
+        } else {
+            let mut chips = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap().w_full();
+            for team in &teams {
+                let id = team.id.clone();
+                let name = if team.name.trim().is_empty() { team.id.clone() } else { team.name.clone() };
+                let count = dedup_role_count(&team.subagents);
+                let active = team.id == selected_team_id;
+                let shown = if active {
+                    format!("✓ {name} · {count} 位角色")
+                } else {
+                    format!("{name} · {count} 位角色")
+                };
+                chips = chips.child(
+                    chip_btn(t, eid(format!("ag-team-{}", team.id)), shown, active)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_select_team(id.clone(), cx))),
+                );
+            }
+            team_section = team_section.child(chips);
+        }
+
+        if let Some(team) = &selected_team {
+            let name = if team.name.trim().is_empty() { team.id.clone() } else { team.name.clone() };
+            let mut roles_row = div().flex().flex_row().items_center().gap(px(5.)).flex_wrap().w_full();
+            if team_roles.is_empty() {
+                roles_row = roles_row.child(tag(t, "未选择角色：请先编辑团队资产勾选子代理", t.warn));
+            }
+            for (id, role_name) in &team_roles {
+                let label = if role_name == id { id.clone() } else { role_name.clone() };
+                roles_row = roles_row.child(ro_meta_badge(t, label));
+            }
+            team_section = team_section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(rgb(t.surface2))
+                    .border_1()
+                    .border_color(rgb(t.border_soft))
+                    .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(5.))
+                            .justify_between()
+                            .gap(px(8.))
                             .flex_wrap()
-                            .child(tag(t, format!("{role_count} 位角色"), t.accent))
-                            .child(tag(t, format!("{} 个团队可选", teams.len()), t.muted))
-                            .child(tag(
-                                t,
-                                if dsh_model_ready { format!("DSH {model_label} 就绪") } else { "DSH 模型未就绪".into() },
-                                if dsh_model_ready { t.good } else { t.warn },
-                            )),
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_wrap()
+                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(name))
+                                    .child(ro_mono_meta(t, team.id.clone()))
+                                    .child(ro_meta_badge(t, format!("{} 位角色", team_roles.len())))
+                                    .child(ro_meta_badge(t, format!("主控工具 {} 项", team.tools.len())))
+                                    .child(ro_meta_badge(t, format!("技能 {} 项", team.skills.len())))
+                                    .when_some(team.model.clone(), |d, m| d.child(ro_meta_badge(t, format!("偏好 {m}")))),
+                            )
+                            .child(
+                                div()
+                                    .id("ag-edit-team-roles")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(t.accent_text))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.opacity(0.8))
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_open_assets(cx)))
+                                    .child("自定义角色与团队 →"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(t.muted))
+                            .child(truncate_ui(&team.body, 160)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .w_full()
+                            .child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("本次参与角色"))
+                            .child(roles_row),
                     ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(8.))
-                        .py(px(8.))
-                        .w_full()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(42.))
-                                .h(px(42.))
-                                .rounded(px(12.))
-                                .bg(linear_gradient(135., linear_color_stop(rgb(t.accent), 0.), linear_color_stop(rgb(t.accent2), 1.)))
-                                .text_color(rgb(0xFFFFFF))
-                                .child(icon(t, Icon::Users, 20.0, 0xFFFFFF)),
-                        )
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("选择自定义团队与标的，启动 DSH 本地协作研判"))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(5.))
-                                .flex_wrap()
-                                .child(tag(t, "所选角色并发分析", t.accent))
-                                .child(tag(t, "→", t.muted))
-                                .child(tag(t, "主控综合真实完成报告", t.accent))
-                                .child(tag(t, "→", t.muted))
-                                .child(tag(t, "校验并归档到历史 / 5 日统计", t.accent)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(t.muted))
-                                .child(format!(
-                                    "当前团队「{team_label}」去重后 {role_count} 位角色；角色失败会显示原因，全部失败不会生成裁决，取消或过期结果不会归档。"
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(6.))
-                                .flex_wrap()
-                                .child(btn(t, "ag-example-600519", "分析 600519 贵州茅台", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.agents_input.update(cx, |i, cx| i.set_text("600519", cx));
-                                    this.run_agents(cx);
-                                })))
-                                .child(btn(t, "ag-example-300750", "分析 300750 宁德时代", false, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.agents_input.update(cx, |i, cx| i.set_text("300750", cx));
-                                    this.run_agents(cx);
-                                })))
-                                .child(btn(t, "ag-example-002594", "分析 002594 比亚迪", false, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.agents_input.update(cx, |i, cx| i.set_text("002594", cx));
-                                    this.run_agents(cx);
-                                }))),
-                        ),
-                );
-            root = root.child(onboard);
-            let preview: Vec<(String, String)> = team_roles.iter().map(|(id, name)| (name.clone(), id.clone())).collect();
-            root = root.child(agent_side_panel(t, None, elapsed_ms, &preview, team_roles.len(), "角色"));
+            );
         }
 
-        if busy.is_none() {
-            if let Some(a) = &analysis {
-                let total = a.analysts.len().max(a.llm_roles_ok).max(1);
-                root = root.child(analysis_sections(t, &a, elapsed_ms, total));
-            }
-        }
+        let team_summary_label = selected_team
+            .as_ref()
+            .map(|x| {
+                let name = if x.name.trim().is_empty() { &x.id } else { &x.name };
+                format!(
+                    "将使用「{name}」（{} 位角色）· {}",
+                    team_roles.len(),
+                    if dsh_model_ready { format!("DSH {model_label}") } else { "DSH 未就绪".into() }
+                )
+            })
+            .unwrap_or_else(|| "请先选择团队".into());
+
+        let config_card = card(t)
+            .p(px(20.))
+            .gap(px(16.))
+            .child(section_header(
+                t,
+                "新一轮团队调研",
+                Some("先配置目标标的与智能体团队，确认后再启动分析"),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("目标标的"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .flex_wrap()
+                            .w_full()
+                            .child(div().w(px(280.)).child(self.agents_input.clone()))
+                            .child(quick_fill),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .w_full()
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("团队与角色"))
+                            .child(ro_meta_badge(t, format!("{} 个团队", teams.len()))),
+                    )
+                    .child(team_section),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .w_full()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(t.border_soft))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted))
+                            .child(team_summary_label),
+                    )
+                    .child(
+                        btn_icon(t, "ag-run", Icon::Play, "开始团队分析", true, false)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_agents(cx))),
+                    ),
+            );
+        root = root.child(config_card);
+        root = root.child(agents_history_card(t, &history, cx));
         if let Some(p) = &perf {
             root = root.child(performance_section(t, p));
         }
-        root
+        root.child(
+            div()
+                .w_full()
+                .pt(px(2.))
+                .text_size(px(10.5))
+                .text_color(rgb(t.faint))
+                .child("本地存储：data_dir/dsh-agent/ · 知识库与记忆可能随授权工具结果发送给 DSH 模型"),
+        )
     }
 
     pub fn page_agents(&mut self, cx: &mut Context<Self>) -> Div {
@@ -883,110 +2527,256 @@ impl VernierApp {
         if self.settings.dsh_agent_enabled {
             return self.page_agents_dsh(t, cx);
         }
-        let mut root = div().flex().flex_col().gap(px(14.)).w_full();
+        let mut root = div().flex().flex_col().gap(px(14.)).w_full().min_w(px(0.));
         let llm_cfg = self.settings.llm_with_proxy();
         let llm_ready = llm_cfg.is_ready();
         let brand = llm_cfg.display_brand();
-        let controls = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap()
-            .child(div().w(px(120.)).child(self.agents_input.clone()))
-            .child(chip_btn(t, "ag-llm", if self.agents.use_llm && llm_ready { format!("{brand} · 开") } else { format!("{brand} · 关") }, self.agents.use_llm && llm_ready).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.agents.use_llm = !this.agents.use_llm; cx.notify(); })))
-            .child(btn(t, "ag-run", if self.agents.running { "协作中…" } else { "运行分析" }, true, self.agents.running).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_agents(cx))));
-        root = root.child(page_title(t, "多智能体", "", Some(controls)));
-        if let Some(e) = &self.agents.error {
-            root = root.child(banner(t, &format!("分析失败：{e}"), t.up));
-        }
-        if !self.agents.history.is_empty() && !self.agents.running {
-            let mut hist = tab_bar(t);
-            for (i, h) in self.agents.history.iter().take(8).enumerate() {
-                let a = h.clone();
-                let active = self.agents.analysis.as_ref().map(|x| x.symbol == h.symbol && x.generated_at == h.generated_at).unwrap_or(false);
-                let label = format!("{} {} · {}", h.symbol, h.name, h.generated_at.get(5..16).unwrap_or(""));
-                hist = hist.child(tab_btn(t, eid(format!("ag-hist-{i}")), label, active).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| { this.agents.analysis = Some(a.clone()); this.agents.elapsed_ms = None; cx.notify(); })));
-            }
-            root = root.child(card(t).child(section_header(t, "历史分析", None).child(tag(t, format!("{} 份", self.agents.history.len()), t.muted))).child(hist));
-        }
+
+        // 运行中视图
         if self.agents.running {
-            root = root.child(
+            root = root.child(page_title(t, "多智能体", "传统多智能体协作", None));
+            return root.child(
                 card(t)
+                    .p(px(18.))
                     .child(empty_state(t, &format!("多智能体正在协作分析 {}…", self.agents.symbol)))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(11.5))
                             .text_color(rgb(t.muted))
-                            .child(if llm_ready {
+                            .child(if llm_ready && self.agents.use_llm {
                                 format!("7 位分析师 → 多空辩论 → 研究经理 → 交易员 → 三方风控 → 组合经理（{brand} 参与）")
                             } else {
-                                format!("使用规则引擎逐个分析师计算；{}可启用大模型推理", if llm_cfg.mode == vernier_core::llm::LlmMode::Api { "配置 DeepSeek 后" } else { "显式允许并选择 DSH 模型后" })
+                                "使用规则引擎逐位分析师计算中…".to_string()
                             }),
                     )
                     .child(workflow_strip(t, true)),
             );
-        } else if self.agents.analysis.is_none() {
-            let onboard = card(t).w_full()
-                .child(section_header(t, "投研协作流程", None).child(div().flex().flex_row().items_center().gap(px(5.))
-                    .child(tag(t, "7 位分析师", t.accent))
-                    .child(tag(t, "6 个阶段", t.muted))
-                    .child(tag(t, if llm_ready { format!("{brand} 可用") } else { "规则引擎".into() }, if llm_ready { t.good } else { t.muted }))))
-                .child(
-                    div().flex().flex_col().items_center().gap(px(8.)).py(px(8.)).w_full()
-                        .child(
-                            div().flex().items_center().justify_center().w(px(42.)).h(px(42.)).rounded(px(12.))
-                                .bg(linear_gradient(135., linear_color_stop(rgb(t.accent), 0.), linear_color_stop(rgb(t.accent2), 1.)))
-                                .text_color(rgb(0xFFFFFF)).child(icon(t, Icon::Users, 20.0, 0xFFFFFF)),
-                        )
-                        .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("选择一只标的，启动多智能体协作研判"))
-                        .child(workflow_strip(t, false))
-                        .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child(format!("结果自动保存到历史分析；{}可启用大模型推理。", if llm_cfg.mode == vernier_core::llm::LlmMode::Api { "配置 DeepSeek 后" } else { "显式允许并选择 DSH 模型后" })))
-                        .child(div().flex().flex_row().items_center().justify_center().gap(px(6.)).flex_wrap()
-                            .child(btn(t, "ag-example-600519", "分析 600519 贵州茅台", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.agents_input.update(cx, |i, cx| i.set_text("600519", cx));
-                                this.run_agents(cx);
-                            })))
-                            .child(btn(t, "ag-example-300750", "分析 300750 宁德时代", false, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.agents_input.update(cx, |i, cx| i.set_text("300750", cx));
-                                this.run_agents(cx);
-                            })))
-                            .child(btn(t, "ag-example-002594", "分析 002594 比亚迪", false, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.agents_input.update(cx, |i, cx| i.set_text("002594", cx));
-                                this.run_agents(cx);
-                            })))),
-                );
-            root = root.child(onboard);
-            let legacy_roles: Vec<(String, String)> = [
-                ("技术面分析师", "均线 / 量价 / 指标"),
-                ("基本面分析师", "估值 / 盈利 / 成长"),
-                ("资金流分析师", "主力净流 / 换手"),
-                ("情绪面分析师", "涨停 / 炸板 / 晋级"),
-                ("新闻事件分析师", "公告 / 研报 / 快讯"),
-                ("政策监管分析师", "行业政策 / 风险"),
-                ("风控经理", "仓位 / 止损 / 回撤"),
-            ]
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect();
-            let legacy_role_total = self
-                .agents
-                .analysis
-                .as_ref()
-                .map(|a| a.analysts.len().max(a.llm_roles_ok))
-                .unwrap_or(7)
-                .max(1);
-            root = root.child(agent_side_panel(t, None, self.agents.elapsed_ms, &legacy_roles, legacy_role_total, "分析师"));
-        }
-        if !llm_ready && !self.agents.running {
-            root = root.child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child(format!("提示：{}，多智能体与深度研究会使用规则引擎完成分析。", if llm_cfg.mode == vernier_core::llm::LlmMode::Api { "当前未配置 API Key 或未启用 AI" } else { "当前 DSH 模型未显式允许/选择或未保存" })));
-        }
-        if !self.agents.running {
-            if let Some(a) = self.agents.analysis.clone() {
-                let legacy_total = a.analysts.len().max(a.llm_roles_ok).max(1);
-                root = root.child(analysis_sections(t, &a, self.agents.elapsed_ms, legacy_total));
-            }
         }
 
-        // 绩效
+        // 报告详情页 / 分析师详情页
+        if self.agents.view == crate::state::SubPageView::Report {
+            if let Some(a) = self.agents.analysis.clone() {
+                if let Some(idx) = self.agents.selected_analyst.filter(|&i| i < a.analysts.len()) {
+                    return root.child(analyst_detail_view(t, &a, idx, cx));
+                }
+                let legacy_total = a.analysts.len().max(a.llm_roles_ok).max(1);
+                return root
+                    .child(agents_report_nav_bar(t, &a, cx))
+                    .child(analysis_sections(t, &a, self.agents.elapsed_ms, legacy_total, cx));
+            }
+            self.agents.view = crate::state::SubPageView::Home;
+            self.agents.selected_analyst = None;
+        }
+
+        // 功能主页（Home）
+        let header_right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .child(status_dot_sm(if llm_ready { t.good } else { t.muted }))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.muted))
+                    .whitespace_nowrap()
+                    .child(if llm_ready {
+                        format!("{brand} 可用")
+                    } else {
+                        "规则引擎模式".to_string()
+                    }),
+            );
+        root = root.child(page_title(t, "多智能体", "多智能体协作研判", Some(header_right)));
+
+        if let Some(e) = &self.agents.error {
+            root = root.child(banner(t, &format!("分析失败：{e}"), t.up));
+        }
+
+        let quick_fill = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .child(div().text_size(px(11.)).text_color(rgb(t.faint)).child("快捷填充："))
+            .child(chip_btn(t, "ag-fill-600519", "600519 贵州茅台", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.agents_input.update(cx, |i, cx| i.set_text("600519", cx));
+                cx.notify();
+            })))
+            .child(chip_btn(t, "ag-fill-300750", "300750 宁德时代", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.agents_input.update(cx, |i, cx| i.set_text("300750", cx));
+                cx.notify();
+            })))
+            .child(chip_btn(t, "ag-fill-002594", "002594 比亚迪", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.agents_input.update(cx, |i, cx| i.set_text("002594", cx));
+                cx.notify();
+            })));
+
+        let llm_active = self.agents.use_llm && llm_ready;
+        let legacy_roles = [
+            "技术面分析师",
+            "基本面分析师",
+            "资金流分析师",
+            "情绪面分析师",
+            "新闻事件分析师",
+            "政策监管分析师",
+            "风控经理",
+        ];
+        let mut role_badges = div().flex().flex_row().items_center().gap(px(5.)).flex_wrap().w_full();
+        for r in legacy_roles {
+            role_badges = role_badges.child(ro_meta_badge(t, r));
+        }
+
+        let config_card = card(t)
+            .p(px(20.))
+            .gap(px(16.))
+            .child(section_header(
+                t,
+                "新一轮协作分析",
+                Some("先配置目标标的与推理模式，再启动 7 位分析师协作研判"),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("目标标的"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .flex_wrap()
+                            .w_full()
+                            .child(div().w(px(280.)).child(self.agents_input.clone()))
+                            .child(quick_fill),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("分析引擎与参与角色"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .child(
+                                chip_btn(
+                                    t,
+                                    "ag-llm",
+                                    if llm_active {
+                                        format!("✓ 启用 {brand} 大模型推理")
+                                    } else {
+                                        format!("启用 {brand} 大模型推理")
+                                    },
+                                    llm_active,
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.agents.use_llm = !this.agents.use_llm;
+                                    cx.notify();
+                                })),
+                            )
+                            .when(!llm_ready, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(t.faint))
+                                        .child("当前未配置大模型，将使用规则引擎运行"),
+                                )
+                            }),
+                    )
+                    .child(role_badges)
+                    .child(workflow_strip(t, false)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .w_full()
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(rgb(t.border_soft))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.muted))
+                            .child(if llm_active {
+                                format!("将使用 7 位内置分析师 + {brand} 大模型完成协作裁决")
+                            } else {
+                                "将使用 7 位内置分析师 + 规则引擎完成协作分析".to_string()
+                            }),
+                    )
+                    .child(
+                        btn_icon(t, "ag-run", Icon::Play, "开始协作分析", true, false)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_agents(cx))),
+                    ),
+            );
+        root = root.child(config_card);
+        let history = self.agents.history.clone();
+        root = root.child(agents_history_card(t, &history, cx));
         if let Some(p) = self.agents.perf.clone() {
             root = root.child(performance_section(t, &p));
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rating_chinese_and_english_subtitle() {
+        assert_eq!(
+            parse_rating_parts("增持 (Overweight)"),
+            ("增持".into(), Some("Overweight".into()))
+        );
+        assert_eq!(
+            parse_rating_parts("持有（Neutral）"),
+            ("持有".into(), Some("Neutral".into()))
+        );
+        assert_eq!(parse_rating_parts("观望"), ("观望".into(), None));
+    }
+
+    #[test]
+    fn deduplicates_summary_and_llm_note() {
+        let summary = "营收+56%，经营现金流1141.85亿，PE11.33。（DSH 组合经理）";
+        let note = "增持 (Overweight) ｜ 营收+56%，经营现金流1141.85亿，PE11.33。（DSH 组合经理）";
+        assert!(is_duplicate_summary(summary, note));
+        assert!(!is_duplicate_summary(summary, "补充说明：建议关注季报披露窗口。"));
+    }
+
+    #[test]
+    fn splits_evidence_source_labels_cleanly() {
+        assert_eq!(
+            split_evidence_source("行情：最新214.77元，换手1.01%"),
+            (Some("行情".into()), "最新214.77元，换手1.01%".into())
+        );
+        assert_eq!(
+            split_evidence_source("[资金流] 2026-12-31主力净流入1.97亿"),
+            (Some("资金流".into()), "2026-12-31主力净流入1.97亿".into())
+        );
+        assert_eq!(
+            split_evidence_source("财务F10 2026-09-30 EPS13.94元"),
+            (Some("财务F10".into()), "2026-09-30 EPS13.94元".into())
+        );
+        assert_eq!(
+            split_evidence_source("无来源前缀的纯证据描述"),
+            (None, "无来源前缀的纯证据描述".into())
+        );
     }
 }

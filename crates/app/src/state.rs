@@ -430,6 +430,14 @@ pub struct QuantState {
     pub wf_windows: usize,
 }
 
+/// 「多智能体」与「深度研究」通用的两层视图状态：功能主页 vs 报告详情页。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SubPageView {
+    #[default]
+    Home,
+    Report,
+}
+
 pub struct AgentsState {
     pub symbol: String,
     pub analysis: Option<AgentAnalysis>,
@@ -442,11 +450,15 @@ pub struct AgentsState {
     pub started_at: Option<std::time::Instant>,
     /// 旧模式分析任务的代次；切换 DSH 独立助手或重新发起任务后旧回调不得覆盖新状态。
     pub generation: u64,
+    /// 当前页面视图：默认停留 `Home` 功能主页，防止历史报告占满页面回不去。
+    pub view: SubPageView,
+    /// 当前打开详情页的分析师索引（`None` 显示结论总览）。
+    pub selected_analyst: Option<usize>,
 }
 
 impl Default for AgentsState {
     fn default() -> Self {
-        Self { symbol: "600519".into(), analysis: None, perf: None, history: Vec::new(), running: false, error: None, use_llm: true, elapsed_ms: None, started_at: None, generation: 0 }
+        Self { symbol: "600519".into(), analysis: None, perf: None, history: Vec::new(), running: false, error: None, use_llm: true, elapsed_ms: None, started_at: None, generation: 0, view: SubPageView::Home, selected_analyst: None }
     }
 }
 
@@ -457,6 +469,8 @@ pub struct ResearchState {
     pub running: bool,
     pub error: Option<String>,
     pub use_llm: bool,
+    /// 当前页面视图：默认停留 `Home` 功能主页，避免被历史报告锁死。
+    pub view: SubPageView,
     pub kb_hits: Vec<KbChunk>,
     pub kb_answer: Option<RagAnswer>,
     pub kb_running: bool,
@@ -466,7 +480,7 @@ pub struct ResearchState {
 
 impl Default for ResearchState {
     fn default() -> Self {
-        Self { symbol: "600519".into(), report: None, history: Vec::new(), running: false, error: None, use_llm: true, kb_hits: Vec::new(), kb_answer: None, kb_running: false, kb_syncing: false, kb_error: None }
+        Self { symbol: "600519".into(), report: None, history: Vec::new(), running: false, error: None, use_llm: true, view: SubPageView::Home, kb_hits: Vec::new(), kb_answer: None, kb_running: false, kb_syncing: false, kb_error: None }
     }
 }
 
@@ -647,6 +661,7 @@ pub struct TextInput {
     pub password: bool,
     multiline_enabled: bool,
     multiline_rows: usize,
+    mono_font: bool,
     scroll_y: f32,
     reveal_cursor: bool,
     multi_layout: Option<MultilineLayout>,
@@ -851,6 +866,7 @@ impl TextInput {
             password,
             multiline_enabled: false,
             multiline_rows: MULTILINE_DEFAULT_ROWS,
+            mono_font: false,
             scroll_y: 0.0,
             reveal_cursor: false,
             multi_layout: None,
@@ -876,6 +892,18 @@ impl TextInput {
         self.multiline_enabled = true;
         self.scroll_y = 0.0;
         self.reveal_cursor = true;
+        cx.notify();
+    }
+
+    /// 调整多行编辑器的可视行数（不影响默认 4 行行为）。
+    pub fn set_multiline_rows(&mut self, rows: usize, cx: &mut Context<Self>) {
+        self.multiline_rows = rows.max(1);
+        cx.notify();
+    }
+
+    /// 切换等宽字体（适用于 Markdown 原文编辑器）。
+    pub fn set_mono(&mut self, mono: bool, cx: &mut Context<Self>) {
+        self.mono_font = mono;
         cx.notify();
     }
 
@@ -1397,6 +1425,7 @@ struct TextElement {
     theme: crate::theme::Theme,
     multiline: bool,
     visible_rows: usize,
+    mono: bool,
 }
 
 impl TextElement {
@@ -1426,7 +1455,7 @@ impl TextElement {
         let color = if placeholder_shown { rgb(self.theme.muted) } else { rgb(self.theme.text) };
         let run = TextRun {
             len: displayed.len(),
-            font: style.font(),
+            font: if self.mono { gpui::font("JetBrains Mono") } else { style.font() },
             color: color.into(),
             background_color: None,
             underline: None,
@@ -1751,6 +1780,7 @@ impl gpui::Render for TextInput {
             theme,
             multiline: self.multiline_enabled,
             visible_rows: self.multiline_rows.max(1),
+            mono: self.mono_font,
         })
     }
 }

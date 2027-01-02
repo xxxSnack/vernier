@@ -31,6 +31,18 @@ enum DshView {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssetEditorMode {
+    Visual,
+    Raw,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum CreateMode {
+    New,
+    Duplicate(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AssetTab {
     Assistants,
     Skills,
@@ -105,6 +117,9 @@ pub struct DshUiState {
     selected_assistant: String,
     view: DshView,
     asset_tab: AssetTab,
+    asset_editor_mode: AssetEditorMode,
+    create_mode: Option<CreateMode>,
+    tools_expanded: bool,
     asset_list: Vec<Asset>,
     asset_selected: Option<String>,
     asset_notice: Option<String>,
@@ -148,7 +163,7 @@ pub fn init(app: &mut VernierApp, cx: &mut Context<VernierApp>) {
     });
     let body_sub = cx.subscribe(&app.dsh.asset_body_input, |this, _, ev: &InputEvent, cx| {
         if matches!(ev, InputEvent::Submit) {
-            this.dsh_apply_asset_body(cx);
+            this.dsh_save_unified(cx);
         }
     });
     app._subscriptions.push(chat_sub);
@@ -178,11 +193,17 @@ impl DshUiState {
         if let Err(e) = library.seed() {
             seed_error = Some(format!("初始化默认助理/技能失败：{e}"));
         }
-        let chat_input = create_multiline(cx, "向 DSH 独立助手提问（Enter 换行，Ctrl+Enter 发送）…");
+        let chat_input = create_multiline(cx, "输入问题（Enter 换行，Ctrl+Enter 发送）…");
+        chat_input.update(cx, |i, cx| i.set_multiline_rows(3, cx));
         let rename_input = make_input(cx, "会话标题", "", false);
-        let asset_raw_input = create_multiline(cx, "资产 Markdown 原文（元数据 + 正文；Ctrl+Enter 保存）…");
-        let asset_id_input = make_input(cx, "新 / 复制目标 ID", "", false);
-        let asset_body_input = create_multiline(cx, "资产正文（方法与规则；Ctrl+Enter 应用并保存）…");
+        let asset_raw_input = create_multiline(cx, "Markdown 原文（Ctrl+Enter 保存）…");
+        asset_raw_input.update(cx, |i, cx| {
+            i.set_multiline_rows(24, cx);
+            i.set_mono(true, cx);
+        });
+        let asset_id_input = make_input(cx, "输入新 ID", "", false);
+        let asset_body_input = create_multiline(cx, "在此编写方法、规则或提示词（Ctrl+Enter 保存）…");
+        asset_body_input.update(cx, |i, cx| i.set_multiline_rows(22, cx));
         let mut state = Self {
             library,
             sessions,
@@ -197,6 +218,9 @@ impl DshUiState {
             selected_assistant: DEFAULT_ASSISTANT_ID.into(),
             view: DshView::Chat,
             asset_tab: AssetTab::Assistants,
+            asset_editor_mode: AssetEditorMode::Visual,
+            create_mode: None,
+            tools_expanded: false,
             asset_list: Vec::new(),
             asset_selected: None,
             asset_notice: None,
@@ -231,6 +255,10 @@ impl DshUiState {
         }
         state.sync_rename_input(cx);
         state
+    }
+
+    pub fn is_assets_view(&self) -> bool {
+        self.view == DshView::Assets
     }
 
     fn asset_kind(&self) -> Kind {
@@ -626,12 +654,485 @@ fn trace_box(t: Theme, lines: &[String]) -> Div {
     box_el
 }
 
-fn tag_box(t: Theme, text: impl AsRef<str>, color: u32) -> Div {
-    div().child(tag(t, text, color))
+fn status_dot(color: u32) -> Div {
+    div()
+        .w(px(6.))
+        .h(px(6.))
+        .rounded(px(99.))
+        .bg(rgb(color))
+        .flex_none()
+}
+
+fn status_indicator(t: Theme, color: u32, text: impl Into<String>) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .child(status_dot(color))
+        .child(
+            div()
+                .min_w(px(0.))
+                .text_size(px(11.5))
+                .text_color(rgb(t.muted))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(text.into()),
+        )
+}
+
+/// 只读状态徽章：无边框淡灰底，严格区别于可交互标签。
+fn ro_badge(t: Theme, text: impl Into<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(t.surface2))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.muted))
+        .whitespace_nowrap()
+        .flex_none()
+        .child(text.into())
+}
+
+fn ro_mono_badge(t: Theme, text: impl Into<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(rgb(t.surface2))
+        .font_family("JetBrains Mono")
+        .text_size(px(10.5))
+        .text_color(rgb(t.muted))
+        .whitespace_nowrap()
+        .flex_none()
+        .child(text.into())
+}
+
+/// 统一按钮体系 1/3：Primary（实心主蓝 + 白字，每视图仅 1 个）。
+fn primary_btn(
+    t: Theme,
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    disabled: bool,
+) -> gpui::Stateful<Div> {
+    btn(t, id, label, true, disabled)
+}
+
+/// 统一按钮体系 2/3：Secondary / Ghost（浅白/浅灰底 + 细边框 + 深灰字）。
+fn ghost_btn(
+    t: Theme,
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    disabled: bool,
+) -> gpui::Stateful<Div> {
+    let id: gpui::SharedString = id.into();
+    let label: gpui::SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .bg(rgb(if t.is_dark() { t.surface2 } else { t.surface }))
+        .border_1()
+        .border_color(rgb(t.border))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.text))
+        .whitespace_nowrap()
+        .flex_none()
+        .when(disabled, |d| d.opacity(0.45))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.surface2)).border_color(rgb(t.border)))
+                .active(move |s| s.bg(rgb(t.surface3)))
+        })
+        .child(label)
+}
+
+/// 统一按钮体系 3/3：Danger Subtle（透明/浅底 + 红字，悬停淡红底）。
+fn danger_btn(
+    t: Theme,
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    disabled: bool,
+) -> gpui::Stateful<Div> {
+    let id: gpui::SharedString = id.into();
+    let label: gpui::SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .px(px(10.))
+        .py(px(5.))
+        .rounded(px(7.))
+        .bg(rgb(t.surface))
+        .border_1()
+        .border_color(rgb(t.border_soft))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.up))
+        .whitespace_nowrap()
+        .flex_none()
+        .when(disabled, |d| d.opacity(0.35))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.up_soft)).border_color(rgb(t.up)))
+                .active(move |s| s.bg(rgb(t.up_soft)))
+        })
+        .child(label)
+}
+
+fn subtle_link_btn(
+    t: Theme,
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    color: u32,
+) -> gpui::Stateful<Div> {
+    let id: gpui::SharedString = id.into();
+    let label: gpui::SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .px(px(5.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color))
+        .whitespace_nowrap()
+        .flex_none()
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(t.surface2)))
+        .child(label)
+}
+
+/// 可交互切换标签：未选中=浅灰底细灰框；已选中=淡蓝底蓝框深蓝字 + ✓ 前缀。
+fn toggle_chip(
+    t: Theme,
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<String>,
+    active: bool,
+) -> gpui::Stateful<Div> {
+    let id: gpui::SharedString = id.into();
+    let text = label.into();
+    let shown = if active {
+        format!("✓ {text}")
+    } else {
+        text
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .bg(rgb(if active { t.accent_soft } else { t.surface2 }))
+        .border_1()
+        .border_color(rgb(if active { t.accent } else { t.border_soft }))
+        .text_size(px(11.5))
+        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .text_color(rgb(if active { t.accent_text } else { t.text }))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(rgb(if active { t.accent_soft } else { t.surface3 }))
+                .border_color(rgb(if active { t.accent } else { t.border }))
+        })
+        .active(move |s| s.bg(rgb(t.surface3)))
+        .child(shown)
+}
+
+fn toggle_chip_danger(
+    t: Theme,
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<String>,
+) -> gpui::Stateful<Div> {
+    let id: gpui::SharedString = id.into();
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .bg(rgb(t.up_soft))
+        .border_1()
+        .border_color(rgb(t.up))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.up))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.opacity(0.85))
+        .child(label.into())
+}
+
+/// 顶栏柔和分段控件（不抢占实心主蓝按钮视觉权重）。
+fn calm_seg_group(t: Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(rgb(t.surface2))
+        .border_1()
+        .border_color(rgb(t.border_soft))
+        .flex_none()
+}
+
+fn calm_seg_btn(
+    t: Theme,
+    id: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    active: bool,
+) -> gpui::Stateful<Div> {
+    let id: gpui::SharedString = id.into();
+    let label: gpui::SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .px(px(11.))
+        .py(px(4.))
+        .rounded(px(6.))
+        .bg(rgb(if active {
+            if t.is_dark() { t.surface3 } else { t.surface }
+        } else {
+            t.surface2
+        }))
+        .when(active, |d| d.border_1().border_color(rgb(t.border)))
+        .text_size(px(12.))
+        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+        .text_color(rgb(if active { t.text } else { t.muted }))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| {
+            let s = s.text_color(rgb(t.text));
+            if active { s } else { s.bg(rgb(t.surface3)) }
+        })
+        .child(label)
+}
+
+fn inline_feedback_bar(
+    t: Theme,
+    text: &str,
+    color: u32,
+    dismiss_id: &'static str,
+    on_dismiss: impl Fn(&mut VernierApp, &ClickEvent, &mut gpui::Window, &mut Context<VernierApp>) + 'static,
+    cx: &mut Context<VernierApp>,
+) -> Div {
+    let mut bg = rgb(color);
+    bg.a = if t.is_dark() { 0.14 } else { 0.07 };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .w_full()
+        .px(px(14.))
+        .py(px(7.))
+        .bg(bg)
+        .border_b_1()
+        .border_color(rgb(t.border_soft))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.))
+                .flex_1()
+                .min_w(px(0.))
+                .child(status_dot(color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(11.5))
+                        .text_color(rgb(color))
+                        .child(text.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .id(dismiss_id)
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .text_size(px(13.))
+                .text_color(rgb(t.muted))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(t.surface2)).text_color(rgb(t.text)))
+                .on_click(cx.listener(on_dismiss))
+                .child("×"),
+        )
+}
+
+/// 工具中文名映射（完整覆盖 agent_mcp::SAFE_TOOLS 全部 41 项；未知工具回退原始 key）。
+fn tool_zh_label(key: &str) -> &str {
+    match key {
+        "quote" => "实时行情",
+        "kline" => "K线",
+        "intraday" => "分时",
+        "ticks" => "逐笔",
+        "auction" => "集合竞价",
+        "indices" => "指数",
+        "market_snapshot" => "全市场快照",
+        "search" => "标的搜索",
+        "northbound" => "北向资金",
+        "margin" => "两融",
+        "limit_up" => "涨停复盘",
+        "limit_pools" => "涨跌停池",
+        "themes" => "题材概念",
+        "boards" => "板块",
+        "money_flow" => "资金流向",
+        "lhb" => "龙虎榜",
+        "chip" => "筹码分布",
+        "news" => "新闻",
+        "fast_news" => "快讯",
+        "announcements" => "公告",
+        "reports" => "研报",
+        "f10" => "F10档案",
+        "pit_financials" => "财报数据",
+        "data_brief" => "数据简报",
+        "stock_context" => "个股全景",
+        "indicators" => "技术指标",
+        "signal" => "技术信号",
+        "dashboard" => "仪表盘",
+        "screen" => "条件选股",
+        "strategies" => "策略",
+        "factors" => "因子",
+        "factor_lab" => "因子实验室",
+        "factor_eval" => "因子评估",
+        "backtest" => "回测",
+        "walk_forward" => "滚动验证",
+        "rl" => "强化学习",
+        "review" => "复盘",
+        "kb_search" => "知识库检索",
+        "agent_memory" => "投研记忆",
+        "health" => "服务健康",
+        "data_status" => "数据状态",
+        other => other,
+    }
+}
+
+const TOOL_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "行情与盘口",
+        &[
+            "quote",
+            "kline",
+            "intraday",
+            "ticks",
+            "auction",
+            "indices",
+            "market_snapshot",
+            "search",
+        ],
+    ),
+    (
+        "资金与涨停",
+        &[
+            "northbound",
+            "margin",
+            "limit_up",
+            "limit_pools",
+            "themes",
+            "boards",
+            "money_flow",
+            "lhb",
+            "chip",
+        ],
+    ),
+    ("资讯与公告", &["news", "fast_news", "announcements", "reports"]),
+    (
+        "基本面与财报",
+        &["f10", "pit_financials", "data_brief", "stock_context"],
+    ),
+    (
+        "量化与选股",
+        &[
+            "indicators",
+            "signal",
+            "dashboard",
+            "screen",
+            "strategies",
+            "factors",
+            "factor_lab",
+            "factor_eval",
+            "backtest",
+            "walk_forward",
+            "rl",
+            "review",
+        ],
+    ),
+    (
+        "知识库与系统",
+        &["kb_search", "agent_memory", "health", "data_status"],
+    ),
+];
+
+fn tool_groups_for(safe_tools: &[String]) -> Vec<(&'static str, Vec<String>)> {
+    let mut assigned = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (group_name, members) in TOOL_GROUPS {
+        let mut tools = Vec::new();
+        for key in *members {
+            if safe_tools.iter().any(|t| t == key) {
+                tools.push((*key).to_string());
+                assigned.insert((*key).to_string());
+            }
+        }
+        if !tools.is_empty() {
+            out.push((*group_name, tools));
+        }
+    }
+    let others: Vec<String> = safe_tools
+        .iter()
+        .filter(|t| !assigned.contains(*t))
+        .cloned()
+        .collect();
+    if !others.is_empty() {
+        out.push(("其他工具", others));
+    }
+    out
+}
+
+fn short_model_name(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some((_, rest)) = trimmed.split_once('/') {
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 fn model_not_ready_message() -> String {
-    "独立助手 DSH 模型未就绪（只读取 settings.dsh_agent_model，未独立配置时继承 llm.dsh，与接入后端模式无关）：请在 系统设置 → AI 模型 → 独立助手模型配置（DSH） 中刷新模型、显式允许并选择模型后保存；不会回退到付费 API。".into()
+    "独立助手 DSH 模型未就绪，请前往系统设置 → AI 模型配置并保存。".into()
 }
 
 fn error_banner_row(t: Theme, text: &str, retry_id: &'static str, cx: &mut Context<VernierApp>) -> Div {
@@ -1220,7 +1721,7 @@ impl VernierApp {
     fn dsh_block_asset_action_if_dirty(&mut self, cx: &mut Context<Self>, action: &str) -> bool {
         if self.dsh_asset_dirty(cx) {
             self.dsh.asset_error = Some(format!(
-                "当前资产有未保存修改，已阻止{action}以防丢失；请先点击「保存原文 / 应用正文并保存」，或点击「重新加载」放弃草稿后再操作。"
+                "当前有未保存修改，已阻止{action}；请先点击「保存」或「重新加载」放弃草稿。"
             ));
             self.dsh.asset_notice = None;
             cx.notify();
@@ -1253,6 +1754,7 @@ impl VernierApp {
         }
         self.dsh.asset_tab = tab;
         self.dsh.asset_selected = None;
+        self.dsh.create_mode = None;
         self.dsh.asset_error = None;
         self.dsh.asset_notice = None;
         if let Err(e) = self.dsh.refresh_assets() {
@@ -1270,9 +1772,125 @@ impl VernierApp {
             return;
         }
         self.dsh.asset_selected = Some(id);
+        self.dsh.create_mode = None;
         self.dsh.asset_error = None;
         self.dsh.asset_notice = None;
         self.dsh.sync_asset_editor_force(cx);
+        cx.notify();
+    }
+
+    pub fn dsh_open_create_new(&mut self, cx: &mut Context<Self>) {
+        if self.dsh_block_asset_action_if_dirty(cx, "新建资产") {
+            return;
+        }
+        self.dsh.sync_asset_id_input_clear(cx);
+        self.dsh.create_mode = Some(CreateMode::New);
+        self.dsh.asset_error = None;
+        self.dsh.asset_notice = None;
+        cx.notify();
+    }
+
+    pub fn dsh_open_create_dup(&mut self, cx: &mut Context<Self>) {
+        if self.dsh_block_asset_action_if_dirty(cx, "复制资产") {
+            return;
+        }
+        let Some(selected_id) = self.dsh.asset_selected.clone() else {
+            return;
+        };
+        self.dsh.sync_asset_id_input_clear(cx);
+        self.dsh.create_mode = Some(CreateMode::Duplicate(selected_id));
+        self.dsh.asset_error = None;
+        self.dsh.asset_notice = None;
+        cx.notify();
+    }
+
+    pub fn dsh_cancel_create(&mut self, cx: &mut Context<Self>) {
+        self.dsh.create_mode = None;
+        self.dsh.sync_asset_id_input_clear(cx);
+        cx.notify();
+    }
+
+    pub fn dsh_confirm_create(&mut self, cx: &mut Context<Self>) {
+        match self.dsh.create_mode.clone() {
+            Some(CreateMode::New) => self.dsh_new_asset(cx),
+            Some(CreateMode::Duplicate(_)) => self.dsh_duplicate_asset(cx),
+            None => {}
+        }
+        if self.dsh.asset_error.is_none() {
+            self.dsh.create_mode = None;
+        }
+        cx.notify();
+    }
+
+    pub fn dsh_toggle_tools_expanded(&mut self, cx: &mut Context<Self>) {
+        self.dsh.tools_expanded = !self.dsh.tools_expanded;
+        cx.notify();
+    }
+
+    pub fn dsh_dismiss_asset_feedback(&mut self, cx: &mut Context<Self>) {
+        self.dsh.asset_notice = None;
+        self.dsh.asset_error = None;
+        cx.notify();
+    }
+
+    pub fn dsh_dismiss_chat_notice(&mut self, cx: &mut Context<Self>) {
+        self.dsh.chat_notice = None;
+        cx.notify();
+    }
+
+    pub fn dsh_dismiss_chat_error(&mut self, cx: &mut Context<Self>) {
+        self.dsh.chat_error = None;
+        cx.notify();
+    }
+
+    pub fn dsh_set_editor_mode(&mut self, mode: AssetEditorMode, cx: &mut Context<Self>) {
+        if self.dsh.asset_editor_mode == mode {
+            return;
+        }
+        if let Some(selected_id) = self.dsh.asset_selected.clone() {
+            let kind = self.dsh.asset_kind();
+            let raw = self.dsh.asset_raw_input.read(cx).value.clone();
+            match (self.dsh.asset_editor_mode, mode) {
+                (AssetEditorMode::Visual, AssetEditorMode::Raw) => {
+                    let body_now = self.dsh.asset_body_input.read(cx).value.clone();
+                    if body_now != self.dsh.asset_baseline_body && !raw.trim().is_empty() {
+                        match patch_asset_raw(&raw, &[], Some(&body_now)) {
+                            Ok(patched) => {
+                                self.dsh
+                                    .asset_raw_input
+                                    .update(cx, |i, cx| i.set_text(patched, cx));
+                            }
+                            Err(e) => {
+                                self.dsh.asset_error =
+                                    Some(format!("同步正文到原文失败：{e}"));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+                (AssetEditorMode::Raw, AssetEditorMode::Visual) => {
+                    if !raw.trim().is_empty() {
+                        match self.dsh.library.parse(kind, &selected_id, &raw) {
+                            Ok(asset) => {
+                                self.dsh
+                                    .asset_body_input
+                                    .update(cx, |i, cx| i.set_text(asset.body, cx));
+                            }
+                            Err(e) => {
+                                self.dsh.asset_error =
+                                    Some(format!("原文校验失败，请修正后再切换可视化：{e}"));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.dsh.asset_editor_mode = mode;
+        self.dsh.asset_error = None;
         cx.notify();
     }
 
@@ -1463,96 +2081,64 @@ impl VernierApp {
         Ok((kind, selected_id, asset, raw))
     }
 
-    /// 可视化编辑统一入口：只改写对应元数据键/正文，保留外部未知元数据；先校验后写盘。
-    fn dsh_structured_commit(
-        &mut self,
-        cx: &mut Context<Self>,
-        updates: Vec<(&'static str, String)>,
-        body: Option<String>,
-        success: String,
-    ) {
+    /// 统一保存入口（每视图唯一主 CTA）：
+    /// 可视化模式下一次保存元数据与正文（保留未知 frontmatter）；原文模式下校验并保存原文。
+    pub fn dsh_save_unified(&mut self, cx: &mut Context<Self>) {
         if !self.settings.dsh_agent_enabled || self.dsh.view != DshView::Assets {
             return;
         }
-        let (kind, id, raw) = match self.dsh.asset_selected.clone().map(|id| (self.dsh.asset_kind(), id, self.dsh.asset_raw_input.read(cx).value.clone())) {
-            Some((kind, id, raw)) => (kind, id, raw),
-            None => {
-                self.dsh.asset_error = Some("请先选择要编辑的资产".into());
-                self.dsh.asset_notice = None;
-                cx.notify();
-                return;
-            }
+        if self.dsh.asset_editor_mode == AssetEditorMode::Raw {
+            self.dsh_save_asset(cx);
+            return;
+        }
+        let Some(selected_id) = self.dsh.asset_selected.clone() else {
+            self.dsh.asset_error = Some("请先选择要保存的资产".into());
+            cx.notify();
+            return;
         };
+        let kind = self.dsh.asset_kind();
         let label = self.dsh.asset_tab.label();
+        let raw = self.dsh.asset_raw_input.read(cx).value.clone();
         if raw.trim().is_empty() {
-            self.dsh.asset_error = Some("原文为空；请填写合法的 Markdown 元数据与正文".into());
+            self.dsh.asset_error = Some("资产原文为空，无法保存。".into());
             self.dsh.asset_notice = None;
             cx.notify();
             return;
         }
-        if let Err(e) = self.dsh_guard_asset_baseline(kind, &id) {
-            self.dsh.asset_error = Some(format!("修改{label}被拒绝：{e}"));
+        if let Err(e) = self.dsh_guard_asset_baseline(kind, &selected_id) {
+            self.dsh.asset_error = Some(format!("保存{label}被拒绝：{e}"));
             self.dsh.asset_notice = None;
             cx.notify();
             return;
         }
-        let library = self.dsh.library.clone();
-        // 角色/队伍/技能/工具/模型勾选与正文编辑共用同一基线保护：
-        // 保留原文中未保存的元数据修改，并在正文编辑框有草稿时一并保留。
-        let mut body_arg = body;
-        if body_arg.is_none() {
-            let draft_asset = match library.parse(kind, &id, &raw) {
-                Ok(asset) => asset,
-                Err(e) => {
-                    self.dsh.asset_error = Some(format!("解析{label}原文失败（未写入）：{e}"));
-                    self.dsh.asset_notice = None;
-                    cx.notify();
-                    return;
-                }
-            };
-            let body_now = self.dsh.asset_body_input.read(cx).value.clone();
-            let baseline_body = self.dsh.asset_baseline_body.clone();
-            let raw_body_changed = draft_asset.body != baseline_body;
-            let body_input_changed = body_now != baseline_body;
-            if body_input_changed {
-                if raw_body_changed && draft_asset.body != body_now {
-                    self.dsh.asset_error = Some(
-                        "原文正文与正文编辑框都有未保存修改：请先统一正文，或点击「重新加载」放弃草稿后再修改元数据。"
-                            .into(),
-                    );
-                    self.dsh.asset_notice = None;
-                    cx.notify();
-                    return;
-                }
-                body_arg = Some(body_now);
-            }
-        }
-        let patched = match patch_asset_raw(&raw, &updates, body_arg.as_deref()) {
+        let body_now = self.dsh.asset_body_input.read(cx).value.clone();
+        let patched = match patch_asset_raw(&raw, &[], Some(&body_now)) {
             Ok(text) => text,
             Err(e) => {
-                self.dsh.asset_error = Some(format!("修改{label}原文失败（未写入）：{e}"));
+                self.dsh.asset_error = Some(format!("合并正文失败（未写入）：{e}"));
                 self.dsh.asset_notice = None;
                 cx.notify();
                 return;
             }
         };
-        let parsed = match library.parse(kind, &id, &patched) {
+        let library = self.dsh.library.clone();
+        let parsed = match library.parse(kind, &selected_id, &patched) {
             Ok(asset) => asset,
             Err(e) => {
-                self.dsh.asset_error = Some(format!("校验{label}原文失败（未写入）：{e}"));
+                self.dsh.asset_error = Some(format!("校验{label}失败（未写入）：{e}"));
                 self.dsh.asset_notice = None;
                 cx.notify();
                 return;
             }
         };
-        match library.save_raw(kind, &id, &patched) {
+        match library.save_raw(kind, &selected_id, &patched) {
             Ok(()) => {
                 if let Err(e) = self.dsh.refresh_assets() {
                     self.dsh.asset_error = Some(format!("刷新资产列表失败：{e}"));
                 } else {
                     self.dsh.asset_selected = Some(parsed.id.clone());
                     self.dsh.asset_error = None;
-                    self.dsh.asset_notice = Some(success);
+                    self.dsh.asset_notice = Some(format!("已保存{label}：{}", parsed.id));
                 }
                 self.dsh.sync_asset_editor_force(cx);
             }
@@ -1561,6 +2147,47 @@ impl VernierApp {
                 self.dsh.asset_notice = None;
             }
         }
+        cx.notify();
+    }
+
+    /// 在可视化模式下把元数据勾选暂存到原文草稿（保留未知元数据与正文草稿），
+    /// 由顶部唯一「保存」按钮统一校验并落盘。
+    fn dsh_stage_metadata(&mut self, cx: &mut Context<Self>, updates: Vec<(&'static str, String)>) {
+        if !self.settings.dsh_agent_enabled || self.dsh.view != DshView::Assets {
+            return;
+        }
+        let Some(id) = self.dsh.asset_selected.clone() else {
+            return;
+        };
+        let kind = self.dsh.asset_kind();
+        let label = self.dsh.asset_tab.label();
+        let raw = self.dsh.asset_raw_input.read(cx).value.clone();
+        if raw.trim().is_empty() {
+            self.dsh.asset_error = Some("原文为空；请先切换到 Markdown 原文修正。".into());
+            self.dsh.asset_notice = None;
+            cx.notify();
+            return;
+        }
+        let patched = match patch_asset_raw(&raw, &updates, None) {
+            Ok(text) => text,
+            Err(e) => {
+                self.dsh.asset_error = Some(format!("更新{label}草稿失败：{e}"));
+                self.dsh.asset_notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(e) = self.dsh.library.parse(kind, &id, &patched) {
+            self.dsh.asset_error = Some(format!("校验{label}草稿失败：{e}"));
+            self.dsh.asset_notice = None;
+            cx.notify();
+            return;
+        }
+        self.dsh
+            .asset_raw_input
+            .update(cx, |i, cx| i.set_text(patched, cx));
+        self.dsh.asset_error = None;
+        self.dsh.asset_notice = None;
         cx.notify();
     }
 
@@ -1577,15 +2204,9 @@ impl VernierApp {
         if kind == Kind::Skill {
             return;
         }
-        let label = self.dsh.asset_tab.label();
         let mut list = asset.skills.clone();
         toggle_list_value(&mut list, &skill_id);
-        self.dsh_structured_commit(
-            cx,
-            vec![("skills", json_list_value(&list))],
-            None,
-            format!("已更新{label}技能引用并保存（{} 项）", list.len()),
-        );
+        self.dsh_stage_metadata(cx, vec![("skills", json_list_value(&list))]);
     }
 
     pub fn dsh_toggle_asset_subagent(&mut self, role_id: String, cx: &mut Context<Self>) {
@@ -1601,20 +2222,9 @@ impl VernierApp {
         if kind == Kind::Skill {
             return;
         }
-        let label = self.dsh.asset_tab.label();
         let mut list = asset.subagents.clone();
         toggle_list_value(&mut list, &role_id);
-        let suffix = if kind == Kind::Team {
-            format!("团队角色（去重后 {} 个）", list.len())
-        } else {
-            format!("子代理引用（{} 个）", list.len())
-        };
-        self.dsh_structured_commit(
-            cx,
-            vec![("subagents", json_list_value(&list))],
-            None,
-            format!("已更新{label}{suffix}并保存"),
-        );
+        self.dsh_stage_metadata(cx, vec![("subagents", json_list_value(&list))]);
     }
 
     pub fn dsh_toggle_asset_tool(&mut self, tool: String, cx: &mut Context<Self>) {
@@ -1630,21 +2240,79 @@ impl VernierApp {
         if kind == Kind::Skill {
             return;
         }
-        if !asset.tools.iter().any(|t| t == &tool) && !agent_mcp::tool_names().iter().any(|t| t == &tool) {
-            self.dsh.asset_error = Some(format!("未知或未授权工具（拒绝加入白名单）：{tool}"));
+        if !asset.tools.iter().any(|t| t == &tool)
+            && !agent_mcp::tool_names().iter().any(|t| t == &tool)
+        {
+            self.dsh.asset_error = Some(format!("未知或未授权工具：{tool}"));
             self.dsh.asset_notice = None;
             cx.notify();
             return;
         }
-        let label = self.dsh.asset_tab.label();
         let mut list = asset.tools.clone();
         toggle_list_value(&mut list, &tool);
-        self.dsh_structured_commit(
-            cx,
-            vec![("tools", json_list_value(&list))],
-            None,
-            format!("已更新{label}工具白名单并保存（{} 项；空列表表示无数据权限）", list.len()),
-        );
+        self.dsh_stage_metadata(cx, vec![("tools", json_list_value(&list))]);
+    }
+
+    pub fn dsh_set_asset_tools_all(&mut self, cx: &mut Context<Self>) {
+        let (kind, _id, _asset, _raw) = match self.dsh_editor_asset(cx) {
+            Ok(v) => v,
+            Err(e) => {
+                self.dsh.asset_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        if kind == Kind::Skill {
+            return;
+        }
+        let all = agent_mcp::tool_names();
+        self.dsh_stage_metadata(cx, vec![("tools", json_list_value(&all))]);
+    }
+
+    pub fn dsh_clear_asset_tools(&mut self, cx: &mut Context<Self>) {
+        let (kind, _id, _asset, _raw) = match self.dsh_editor_asset(cx) {
+            Ok(v) => v,
+            Err(e) => {
+                self.dsh.asset_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        if kind == Kind::Skill {
+            return;
+        }
+        self.dsh_stage_metadata(cx, vec![("tools", "[]".to_string())]);
+    }
+
+    pub fn dsh_toggle_tool_group(&mut self, group_tools: Vec<String>, cx: &mut Context<Self>) {
+        let (kind, _id, asset, _raw) = match self.dsh_editor_asset(cx) {
+            Ok(v) => v,
+            Err(e) => {
+                self.dsh.asset_error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        if kind == Kind::Skill {
+            return;
+        }
+        let safe = agent_mcp::tool_names();
+        let valid: Vec<String> = group_tools
+            .into_iter()
+            .filter(|t| safe.iter().any(|s| s == t))
+            .collect();
+        let all_selected = valid.iter().all(|t| asset.tools.iter().any(|x| x == t));
+        let mut list = asset.tools.clone();
+        if all_selected {
+            list.retain(|x| !valid.iter().any(|t| t == x));
+        } else {
+            for t in valid {
+                if !list.iter().any(|x| x == &t) {
+                    list.push(t);
+                }
+            }
+        }
+        self.dsh_stage_metadata(cx, vec![("tools", json_list_value(&list))]);
     }
 
     pub fn dsh_set_asset_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
@@ -1657,7 +2325,6 @@ impl VernierApp {
                 return;
             }
         };
-        let label = self.dsh.asset_tab.label();
         let rendered = match model.as_deref() {
             Some(m) => {
                 let allowed = {
@@ -1668,7 +2335,7 @@ impl VernierApp {
                 };
                 if !allowed {
                     self.dsh.asset_error = Some(format!(
-                        "模型偏好 {m} 不在当前已允许的 DSH 模型目录中；请先在设置中允许该模型，或选择跟随默认"
+                        "模型偏好 {m} 不在已允许的 DSH 模型目录中，请先在设置中允许该模型。"
                     ));
                     self.dsh.asset_notice = None;
                     cx.notify();
@@ -1678,43 +2345,7 @@ impl VernierApp {
             }
             None => "null".to_string(),
         };
-        let success = match model.as_deref() {
-            Some(m) => format!("已保存{label}模型偏好：{m}"),
-            None => format!("已保存{label}模型偏好：跟随默认（不覆盖主控模型）"),
-        };
-        self.dsh_structured_commit(cx, vec![("model", rendered)], None, success);
-    }
-
-    pub fn dsh_apply_asset_body(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.dsh_agent_enabled || self.dsh.view != DshView::Assets {
-            return;
-        }
-        let (kind, _id, _asset, _raw) = match self.dsh_editor_asset(cx) {
-            Ok(v) => v,
-            Err(e) => {
-                self.dsh.asset_error = Some(e);
-                self.dsh.asset_notice = None;
-                cx.notify();
-                return;
-            }
-        };
-        if kind == Kind::Skill {
-            return;
-        }
-        let body = self.dsh.asset_body_input.read(cx).value.clone();
-        let label = self.dsh.asset_tab.label();
-        let body_label = match kind {
-            Kind::Team => "主控方法与规则",
-            Kind::Assistant => "助手方法与规则",
-            Kind::Subagent => "角色方法与规则",
-            Kind::Skill => "技能正文",
-        };
-        self.dsh_structured_commit(
-            cx,
-            Vec::new(),
-            Some(body),
-            format!("已保存{label}{body_label}（正文）并保留外部元数据"),
-        );
+        self.dsh_stage_metadata(cx, vec![("model", rendered)]);
     }
 
     pub fn dsh_reload_asset(&mut self, cx: &mut Context<Self>) {
@@ -1918,13 +2549,12 @@ struct DshViewData {
     sessions: Vec<Session>,
     active_id: Option<String>,
     busy: Option<BusyView>,
-    view: DshView,
     asset_tab: AssetTab,
+    asset_editor_mode: AssetEditorMode,
+    create_mode: Option<CreateMode>,
+    tools_expanded: bool,
     selected_assistant: String,
     assistants: Vec<(String, String)>,
-    skills_count: usize,
-    subagents: Vec<Asset>,
-    teams: Vec<Asset>,
     all_skills: Vec<Asset>,
     all_subagents: Vec<Asset>,
     allowed_models: Vec<String>,
@@ -1959,13 +2589,12 @@ fn snapshot(s: &DshUiState) -> DshViewData {
             cancel_requested: b.cancel.load(Ordering::SeqCst),
             elapsed_secs: b.started.elapsed().as_secs(),
         }),
-        view: s.view,
         asset_tab: s.asset_tab,
+        asset_editor_mode: s.asset_editor_mode,
+        create_mode: s.create_mode.clone(),
+        tools_expanded: s.tools_expanded,
         selected_assistant: s.selected_assistant.clone(),
         assistants: s.assistants.iter().map(|a| (a.id.clone(), a.name.clone())).collect(),
-        skills_count: s.skills.len(),
-        subagents: s.subagents.clone(),
-        teams: s.teams.clone(),
         all_skills: s.skills.clone(),
         all_subagents: s.subagents.clone(),
         allowed_models: Vec::new(),
@@ -1986,237 +2615,212 @@ fn snapshot(s: &DshUiState) -> DshViewData {
     }
 }
 
-/// 右栏「DSH 会话上下文」：显示独立助手真实模型、运行时与当前会话状态，不读取旧 AI 消息。
+/// 单层顶栏左侧分段切换器：[对话] | [助理与资产]。
+pub fn render_header_switcher(app: &VernierApp, t: Theme, cx: &mut Context<VernierApp>) -> Div {
+    let view = app.dsh.view;
+    calm_seg_group(t)
+        .child(
+            calm_seg_btn(t, "dsh-top-tab-chat", "对话", view == DshView::Chat)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_show_chat(cx))),
+        )
+        .child(
+            calm_seg_btn(t, "dsh-top-tab-assets", "助理与资产", view == DshView::Assets)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_show_assets(cx))),
+        )
+}
+
+/// 单层顶栏右侧：单一精简状态指示 + （仅对话模式下）新建会话按钮。
+pub fn render_header_right(app: &VernierApp, t: Theme, cx: &mut Context<VernierApp>) -> Div {
+    let s = &app.dsh;
+    let ready = model_ready(&app.settings);
+    let model_short = short_model_name(&app.settings.agent_dsh().selection_label());
+    let busy = s.busy.is_some() || s.team.busy.is_some();
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .flex_none();
+
+    if s.server_error.is_some() {
+        row = row
+            .child(status_indicator(t, t.up, "运行时异常"))
+            .child(
+                ghost_btn(t, "dsh-top-retry", "重试", false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_dsh_server(cx))),
+            );
+    } else if s.server.is_none() {
+        row = row
+            .child(status_indicator(t, t.warn, "运行时未启动"))
+            .child(
+                ghost_btn(t, "dsh-top-retry", "启动", false)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry_dsh_server(cx))),
+            );
+    } else if !ready {
+        row = row
+            .child(status_indicator(t, t.warn, "DSH 未就绪"))
+            .child(
+                ghost_btn(t, "dsh-top-settings", "去设置", false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.settings_state.tab = 4;
+                        this.navigate(Page::Settings, cx);
+                    },
+                )),
+            );
+    } else if busy {
+        row = row.child(status_indicator(
+            t,
+            t.warn,
+            format!("运行中 · {model_short}"),
+        ));
+    } else {
+        row = row.child(status_indicator(
+            t,
+            t.good,
+            format!("DSH 就绪 · {model_short}"),
+        ));
+    }
+
+    if s.view == DshView::Chat {
+        row = row.child(
+            ghost_btn(t, "ai-dsh-new-session", "+ 新建会话", false)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_new_session(cx))),
+        );
+    }
+    row
+}
+
+/// 右栏「DSH 会话」：精简展示会话数量、状态圆点与最近提问。
 pub fn render_context_card(app: &VernierApp, t: Theme, cx: &mut Context<VernierApp>) -> Div {
     let s = &app.dsh;
-    let enabled = app.settings.dsh_agent_enabled;
-    let agent_cfg = app.settings.agent_dsh();
-    let model_ready_flag = agent_cfg.is_selection_valid();
-    let model_label = agent_cfg.selection_label();
     let active = s
         .active_session
         .as_ref()
         .and_then(|id| s.sessions_list.iter().find(|x| &x.id == id));
-    let server_text = if s.server_error.is_some() {
-        "运行时启动失败"
-    } else if s.server.is_some() {
-        "运行时已就绪"
-    } else {
-        "运行时未启动"
-    };
-    let server_color = if s.server_error.is_some() {
-        t.up
-    } else if s.server.is_some() {
-        t.good
-    } else {
-        t.warn
-    };
+    let has_busy = s.busy.is_some();
 
-    let header = section_header(t, "DSH 会话上下文", None).child(
-        div()
-            .flex().flex_row().items_center().gap(px(5.))
-            .child(tag(
-                t,
-                if model_ready_flag {
-                    format!("模型 {model_label}")
-                } else {
-                    "DSH 模型未就绪".to_string()
-                },
-                if model_ready_flag { t.accent } else { t.warn },
-            ))
-            .child(
-                chip_btn(t, "dsh-context-settings", "模型设置", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.settings_state.tab = 4;
-                    this.navigate(Page::Settings, cx);
-                })),
-            ),
+    let header = section_header(t, "DSH 会话", None).child(
+        ghost_btn(t, "dsh-context-settings", "模型设置", false).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                this.settings_state.tab = 4;
+                this.navigate(Page::Settings, cx);
+            },
+        )),
     );
 
-    let mut body = div().flex().flex_col().gap(px(8.)).w_full();
-    body = body.child(
-        div()
-            .flex().flex_row().items_center().gap(px(4.)).flex_wrap()
-            .child(tag(
-                t,
-                if enabled { "独立助手已开启" } else { "独立助手已关闭" },
-                if enabled { t.good } else { t.muted },
-            ))
-            .child(tag(t, server_text, server_color))
-            .when(s.busy.is_some() || s.team.busy.is_some(), |d| d.child(tag(t, if s.team.busy.is_some() { "团队任务运行中" } else { "任务运行中" }, t.accent))),
-    );
-    body = body.child(
-        div()
-            .text_size(px(10.5))
-            .text_color(rgb(t.faint))
-            .child("此处只显示独立助手的真实 DSH 会话状态，不读取旧 AI 对话上下文。知识库与记忆可能随授权工具结果发送给 DSH 模型。"),
-    );
+    let (status_color, status_text) = if s.server_error.is_some() {
+        (t.up, "异常")
+    } else if has_busy {
+        (t.warn, "运行中")
+    } else if s.server.is_some() && model_ready(&app.settings) {
+        (t.good, "空闲")
+    } else {
+        (t.warn, "待配置")
+    };
+
+    let stats_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(rgb(t.surface2))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(t.muted))
+                        .child("会话"),
+                )
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .child(format!("{}", s.sessions_list.len())),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .flex_1()
+                .min_w(px(0.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(rgb(t.surface2))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(t.muted))
+                        .child("状态"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .child(status_dot(status_color))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child(status_text),
+                        ),
+                ),
+        );
+
+    let mut body = div().flex().flex_col().gap(px(10.)).w_full().child(stats_row);
 
     if let Some(sess) = active {
         let title = session_title_text(sess);
         let turn_count = sess.turns.len();
-        let chars: usize = sess
-            .turns
-            .iter()
-            .map(|x| x.question.chars().count() + x.answer.chars().count())
-            .sum();
         let busy_active = s.busy.as_ref().map(|b| b.session_id == sess.id).unwrap_or(false);
         body = body.child(
             div()
-                .flex().flex_col().gap(px(3.)).w_full().p(px(9.)).rounded(px(8.))
-                .bg(rgb(t.surface2)).border_1().border_color(rgb(t.border_soft))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(title))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .w_full()
+                .p(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(t.surface2))
                 .child(
                     div()
-                        .flex().flex_row().items_center().gap(px(4.)).flex_wrap()
-                        .child(tag(t, format!("助理 {}", sess.assistant), t.muted))
-                        .child(tag(t, format!("{} 轮", turn_count), t.accent))
-                        .when(busy_active, |d| d.child(tag(t, "本会话运行中", t.accent))),
-                ),
-        );
-
-        let recent: Vec<String> = sess.turns.iter().rev().take(3).map(|x| x.question.clone()).collect();
-        let mut q_rows = div().flex().flex_col().gap(px(4.)).w_full();
-        if recent.is_empty() {
-            q_rows = q_rows.child(div().text_size(px(11.)).text_color(rgb(t.faint)).child("该会话暂无提问"));
-        }
-        for (i, q) in recent.iter().enumerate() {
-            let text = q.clone();
-            q_rows = q_rows.child(
-                div()
-                    .id(eid(format!("dsh-context-recent-{i}")))
-                    .flex().flex_row().items_center().gap(px(6.)).w_full()
-                    .px(px(8.)).py(px(5.5)).rounded(px(6.))
-                    .bg(rgb(t.surface2)).border_1().border_color(rgb(t.border_soft))
-                    .cursor_pointer().hover(move |st| st.bg(rgb(t.surface3)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.dsh.chat_input.update(cx, |inp, inp_cx| inp.set_text(text.clone(), inp_cx));
-                        this.dsh_show_chat(cx);
-                    }))
-                    .child(icon(t, Icon::Search, 12.0, t.faint))
-                    .child(
-                        div()
-                            .flex_1().min_w(px(0.)).text_size(px(11.)).text_color(rgb(t.text))
-                            .whitespace_nowrap().overflow_hidden()
-                            .child(q.chars().take(34).collect::<String>()),
-                    ),
-            );
-        }
-        body = body.child(
-            div()
-                .flex().flex_col().gap(px(5.)).w_full()
-                .child(
-                    div()
-                        .flex().flex_row().items_center().gap(px(5.))
-                        .child(icon(t, Icon::Clock, 12.0, t.muted))
-                        .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.muted)).child("最近 DSH 提问")),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .w_full()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(title),
+                        )
+                        .when(busy_active, |d| d.child(status_dot(t.warn))),
                 )
-                .child(q_rows),
-        );
-        body = body
-            .child(divider(t))
-            .child(
-                div()
-                    .flex().flex_row().items_end().gap(px(2.)).w_full()
-                    .child(metric(t, "会话", format!("{}", s.sessions_list.len()), None, None))
-                    .child(metric(t, "轮次", format!("{}", turn_count), None, None))
-                    .child(metric(t, "字符", format!("{}", chars), None, None))
-                    .child(metric(
-                        t,
-                        "状态",
-                        if s.busy.is_some() {
-                            if busy_active { "本轮运行中".to_string() } else { "任务运行中".to_string() }
-                        } else {
-                            "空闲".to_string()
-                        },
-                        None,
-                        Some(if s.busy.is_some() { t.accent } else { t.good }),
-                    )),
-            );
-    } else {
-        body = body
-            .child(empty_state(t, "暂无 DSH 会话；在左侧提问后显示真实会话状态。"))
-            .child(
-                div()
-                    .flex().flex_row().items_end().gap(px(2.)).w_full()
-                    .child(metric(t, "会话", format!("{}", s.sessions_list.len()), None, None))
-                    .child(metric(
-                        t,
-                        "状态",
-                        if s.busy.is_some() { "任务运行中".to_string() } else { "空闲".to_string() },
-                        None,
-                        Some(if s.busy.is_some() { t.accent } else { t.good }),
-                    )),
-            );
-    }
-
-    card(t).child(header).child(body)
-}
-
-pub fn render_chat_card(app: &mut VernierApp, t: Theme, cx: &mut Context<VernierApp>) -> Div {
-    let mut data = snapshot(&app.dsh);
-    let ready = model_ready(&app.settings);
-    data.model_ready = ready;
-    let model_label = app.settings.agent_dsh().selection_label();
-    data.allowed_models = {
-        let cfg = app.settings.agent_dsh();
-        cfg.models
-            .iter()
-            .filter(|m| cfg.is_allowed(&m.provider, &m.model))
-            .map(|m| m.label())
-            .collect()
-    };
-    let asset_raw_now = app.dsh.asset_raw_input.read(cx).value.clone();
-    let asset_body_now = app.dsh.asset_body_input.read(cx).value.clone();
-    data.asset_dirty = app.dsh.asset_is_dirty_with(&asset_raw_now, &asset_body_now);
-    data.asset_external_changed = app.dsh.asset_external_changed();
-
-    let tabs = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(4.))
-        .child(
-            seg_group(t)
-                .child(
-                    seg_btn(t, "dsh-tab-chat", "对话", data.view == DshView::Chat)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_show_chat(cx))),
-                )
-                .child(
-                    seg_btn(t, "dsh-tab-assets", "助理与资产", data.view == DshView::Assets)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_show_assets(cx))),
-                ),
-        )
-        .when(data.view == DshView::Chat, |d| {
-            d.child(
-                chip_btn(
-                    t,
-                    "dsh-trace-toggle",
-                    if data.show_trace { "隐藏轨迹" } else { "显示轨迹" },
-                    data.show_trace,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_toggle_trace(cx))),
-            )
-        });
-
-    let server_tag = if data.server_error.is_some() {
-        tag_box(t, "运行时启动失败", t.up)
-    } else if data.server_ready {
-        tag_box(t, "本地 MCP 运行中", t.good)
-    } else {
-        tag_box(t, "运行时未启动", t.warn)
-    };
-    let model_tag = if ready {
-        tag_box(t, format!("模型 {model_label}"), t.accent)
-    } else {
-        tag_box(t, "DSH 模型未就绪", t.warn)
-    };
-
-    let mut card_el = card(t)
-        .flex_1()
-        .min_w(px(560.))
-        .min_h(px(560.))
-        .child(
-            section_header(t, "DSH 独立助手", Some("本地智能体 · 每轮独占会话"))
                 .child(
                     div()
                         .flex()
@@ -2224,43 +2828,145 @@ pub fn render_chat_card(app: &mut VernierApp, t: Theme, cx: &mut Context<Vernier
                         .items_center()
                         .gap(px(5.))
                         .flex_wrap()
-                        .child(tabs)
-                        .child(server_tag)
-                        .child(model_tag)
-                        .when(data.busy.is_some(), |d| d.child(tag(t, "任务运行中", t.accent))),
+                        .child(ro_badge(t, format!("助理 {}", sess.assistant)))
+                        .child(ro_badge(t, format!("{turn_count} 轮"))),
                 ),
         );
 
-    if let Some(err) = data.server_error.clone() {
-        card_el = card_el.child(error_banner_row(
-            t,
-            &format!("DSH 本地运行时启动失败：{err}（仅回环监听；不会回退付费 API）"),
-            "dsh-retry-server",
-            cx,
-        ));
-    } else if !data.server_ready {
-        card_el = card_el.child(error_banner_row(
-            t,
-            "DSH 本地运行时未启动；请重试启动（不会回退付费 API）。",
-            "dsh-retry-server",
-            cx,
-        ));
-    }
-    if !ready {
-        card_el = card_el.child(warning_banner_row(t, &model_not_ready_message(), "dsh-go-model-settings", cx));
-    }
-    card_el = card_el.child(banner(
-        t,
-        "隐私提示：DSH 本地运行时可通过授权工具读取本地知识库与记忆，相关内容可能随工具结果发送给 DSH 模型；请勿在知识库或记忆中保存敏感信息。",
-        t.warn,
-    ));
-
-    let body = if data.view == DshView::Assets {
-        render_assets_view(t, &data, cx)
+        let recent: Vec<String> = sess.turns.iter().rev().take(3).map(|x| x.question.clone()).collect();
+        if !recent.is_empty() {
+            let mut q_rows = div().flex().flex_col().gap(px(4.)).w_full();
+            for (i, q) in recent.iter().enumerate() {
+                let text = q.clone();
+                q_rows = q_rows.child(
+                    div()
+                        .id(eid(format!("dsh-context-recent-{i}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(5.5))
+                        .rounded(px(6.))
+                        .bg(rgb(t.surface2))
+                        .cursor_pointer()
+                        .hover(move |st| st.bg(rgb(t.surface3)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.dsh
+                                .chat_input
+                                .update(cx, |inp, inp_cx| inp.set_text(text.clone(), inp_cx));
+                            this.dsh_show_chat(cx);
+                        }))
+                        .child(icon(t, Icon::Search, 12.0, t.faint))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(11.))
+                                .text_color(rgb(t.text))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(truncate_chars(q, 30)),
+                        ),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(t.muted))
+                            .child("最近提问"),
+                    )
+                    .child(q_rows),
+            );
+        }
     } else {
-        render_chat_view(t, &data, cx)
-    };
-    card_el.child(body)
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .py(px(18.))
+                .text_size(px(11.5))
+                .text_color(rgb(t.faint))
+                .child("暂无会话，在左侧提问后自动创建"),
+        );
+    }
+
+    card(t).w_full().child(header).child(body)
+}
+
+/// 对话模式主卡片（无重复标题栏，无刺眼黄色隐私横幅）。
+pub fn render_chat_card(app: &mut VernierApp, t: Theme, cx: &mut Context<VernierApp>) -> Div {
+    let mut data = snapshot(&app.dsh);
+    data.model_ready = model_ready(&app.settings);
+
+    let mut shell = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(480.))
+        .min_h(px(620.))
+        .rounded(px(12.))
+        .bg(rgb(t.surface))
+        .border_1()
+        .border_color(rgb(t.border))
+        .shadow(card_shadow(t))
+        .overflow_hidden();
+
+    if let Some(err) = data.server_error.clone() {
+        shell = shell.child(
+            div()
+                .px(px(14.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(rgb(t.border_soft))
+                .child(error_banner_row(
+                    t,
+                    &format!("运行时启动失败：{err}"),
+                    "dsh-retry-server",
+                    cx,
+                )),
+        );
+    } else if !data.server_ready {
+        shell = shell.child(
+            div()
+                .px(px(14.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(rgb(t.border_soft))
+                .child(error_banner_row(
+                    t,
+                    "DSH 本地运行时未启动",
+                    "dsh-retry-server",
+                    cx,
+                )),
+        );
+    } else if !data.model_ready {
+        shell = shell.child(
+            div()
+                .px(px(14.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(rgb(t.border_soft))
+                .child(warning_banner_row(
+                    t,
+                    &model_not_ready_message(),
+                    "dsh-go-model-settings",
+                    cx,
+                )),
+        );
+    }
+
+    shell.child(render_chat_view(t, &data, cx))
 }
 
 fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) -> Div {
@@ -2275,23 +2981,25 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
         .map(|b| data.active_id.as_deref() == Some(b.session_id.as_str()))
         .unwrap_or(false);
 
-    // 左侧会话列表
+    // 左侧轻量会话栏
     let mut session_rows = div()
         .id("dsh-session-scroll")
         .flex()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(2.))
         .w_full()
         .flex_1()
-        .min_h(px(120.))
+        .min_h(px(160.))
+        .p(px(8.))
         .overflow_y_scroll();
     if data.sessions.is_empty() {
         session_rows = session_rows.child(
             div()
-                .p(px(6.))
-                .text_size(px(11.))
+                .px(px(8.))
+                .py(px(12.))
+                .text_size(px(11.5))
                 .text_color(rgb(t.faint))
-                .child("暂无会话；点击「新建会话」或直接提问自动创建。"),
+                .child("暂无会话"),
         );
     }
     for sess in &data.sessions {
@@ -2306,28 +3014,40 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
         session_rows = session_rows.child(
             div()
                 .id(eid(format!("dsh-sess-{}", sess.id)))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(6.))
                 .w_full()
-                .px(px(7.))
-                .py(px(5.5))
+                .pl(px(10.))
+                .pr(px(8.))
+                .py(px(7.))
                 .rounded(px(6.))
-                .bg(rgb(if active { t.accent_soft } else { t.surface }))
-                .border_1()
-                .border_color(rgb(if active { t.accent } else { t.border_soft }))
+                .bg(rgb(if active { t.accent_soft } else { t.surface2 }))
                 .cursor_pointer()
-                .hover(move |s| s.bg(rgb(t.surface3)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_select_session(id.clone(), cx)))
-                .when(running, |d| {
-                    d.child(div().w(px(5.)).h(px(5.)).rounded(px(99.)).flex_none().bg(rgb(t.accent)))
+                .hover(move |s| s.bg(rgb(if active { t.accent_soft } else { t.surface3 })))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dsh_select_session(id.clone(), cx)
+                }))
+                .when(active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(5.))
+                            .bottom(px(5.))
+                            .w(px(3.))
+                            .rounded(px(2.))
+                            .bg(rgb(t.accent)),
+                    )
                 })
+                .when(running, |d| d.child(status_dot(t.warn)))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(11.5))
+                        .text_size(px(12.))
                         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                         .text_color(rgb(if active { t.accent_text } else { t.text }))
                         .whitespace_nowrap()
@@ -2338,18 +3058,29 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
     }
 
     let assistants_ui: Vec<(String, String)> = if data.assistants.is_empty() {
-        vec![(DEFAULT_ASSISTANT_ID.to_string(), DEFAULT_ASSISTANT_ID.to_string())]
+        vec![(DEFAULT_ASSISTANT_ID.to_string(), "默认助理".to_string())]
     } else {
         data.assistants.clone()
     };
-    let mut assistant_chips = div().flex().flex_row().gap(px(3.)).flex_wrap().w_full();
+    let mut assistant_chips = div()
+        .flex()
+        .flex_row()
+        .gap(px(4.))
+        .flex_wrap()
+        .w_full();
     for (aid, name) in assistants_ui {
-        let label = if name.trim().is_empty() { aid.clone() } else { name };
+        let label = if name.trim().is_empty() {
+            aid.clone()
+        } else {
+            truncate_chars(&name, 8)
+        };
         let active = data.selected_assistant == aid;
         let id_for_click = aid.clone();
         assistant_chips = assistant_chips.child(
-            chip_btn(t, eid(format!("dsh-asst-{}", aid)), label, active).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_set_assistant(id_for_click.clone(), cx)),
+            toggle_chip(t, eid(format!("dsh-asst-{}", aid)), label, active).on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dsh_set_assistant(id_for_click.clone(), cx)
+                }),
             ),
         );
     }
@@ -2357,111 +3088,171 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
     let session_sidebar = div()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .w(px(178.))
+        .w(px(196.))
         .flex_none()
-        .p(px(8.))
-        .rounded(px(9.))
         .bg(rgb(t.surface2))
-        .border_1()
-        .border_color(rgb(t.border_soft))
+        .border_r_1()
+        .border_color(rgb(t.border))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(10.))
+                .border_b_1()
+                .border_color(rgb(t.border_soft))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.faint))
+                        .child("当前助理"),
+                )
+                .child(assistant_chips),
+        )
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .w_full()
+                .px(px(12.))
+                .pt(px(10.))
+                .pb(px(4.))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(t.muted))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.faint))
                         .child(format!("会话 · {}", data.sessions.len())),
-                )
-                .child(
-                    btn(t, "dsh-new-session", "新建", false, false)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_new_session(cx))),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .w_full()
-                .child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("新会话助理"))
-                .child(assistant_chips),
-        )
-        .child(divider(t))
         .child(session_rows);
 
-    // 主对话区
-    let mut active_header = div().flex().flex_row().items_center().gap(px(5.)).w_full().flex_wrap();
+    // 精简对话工具条
+    let mut toolbar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .w_full()
+        .px(px(14.))
+        .py(px(9.))
+        .border_b_1()
+        .border_color(rgb(t.border_soft));
+
+    let mut left_info = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .flex_1()
+        .min_w(px(0.));
     if let Some(sess) = &active_session {
-        active_header = active_header
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(120.))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(t.text))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(session_title_text(sess)),
-            )
-            .child(tag(t, format!("助理 {}", sess.assistant), t.muted));
+        left_info = left_info
+            .when_some(data.rename_input.clone(), |d, input| {
+                d.child(div().flex_1().min_w(px(100.)).max_w(px(280.)).child(input))
+            })
+            .child(ro_badge(t, sess.assistant.clone()))
+            .when(busy_active, |d| d.child(status_dot(t.warn)));
     } else {
-        active_header = active_header.child(
+        left_info = left_info.child(
             div()
-                .flex_1()
-                .min_w(px(120.))
-                .text_size(px(12.))
-                .text_color(rgb(t.faint))
-                .child("未选择会话（发送问题时会自动创建，默认助理 default）"),
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(t.muted))
+                .child("新对话"),
         );
     }
-    if busy_active {
-        active_header = active_header.child(tag(t, "本轮运行中", t.accent));
-    }
 
-    let mut rename_row = div().flex().flex_row().items_center().gap(px(5.)).w_full();
-    if let Some(input) = data.rename_input.clone() {
-        rename_row = rename_row
-            .child(div().flex_1().min_w(px(80.)).child(input))
+    let mut right_actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .flex_none();
+    if active_session.is_some() {
+        right_actions = right_actions
             .child(
-                btn(t, "dsh-session-rename", "重命名", false, active_session.is_none() || busy_active).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_rename_session(cx)),
-                ),
+                ghost_btn(t, "dsh-session-rename", "重命名", busy_active)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_rename_session(cx))),
             )
             .child(
-                btn(t, "dsh-session-delete", "删除", false, active_session.is_none() || busy_active).on_click(
+                danger_btn(t, "dsh-session-delete", "删除", busy_active).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_delete_active_session(cx)),
                 ),
             );
     }
+    right_actions = right_actions.child(
+        subtle_link_btn(
+            t,
+            "dsh-trace-toggle",
+            if data.show_trace { "隐藏轨迹" } else { "显示轨迹" },
+            if data.show_trace { t.accent_text } else { t.muted },
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_toggle_trace(cx))),
+    );
+    toolbar = toolbar.child(left_info).child(right_actions);
 
     let mut messages = div()
         .id("dsh-chat-scroll")
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(10.))
         .w_full()
         .flex_1()
-        .min_h(px(230.))
+        .min_h(px(340.))
+        .p(px(14.))
         .overflow_y_scroll();
-    if active_session.is_none() && data.busy.is_none() {
-        messages = messages.child(empty_state(t, "暂无会话消息：在下方输入问题，或先选择/新建会话并选择助理"));
+
+    if active_session.as_ref().map(|s| s.turns.is_empty()).unwrap_or(true) && data.busy.is_none() {
+        messages = messages.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .w_full()
+                .py(px(64.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(36.))
+                        .h(px(36.))
+                        .rounded(px(10.))
+                        .bg(rgb(t.accent_soft))
+                        .text_color(rgb(t.accent_text))
+                        .text_size(px(16.))
+                        .child("✦"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .child("开始向 DSH 助手提问"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.faint))
+                        .child("支持真实行情、财务、资讯与投研记忆工具调用"),
+                ),
+        );
     }
+
     if let Some(sess) = &active_session {
-        for (ti, turn) in sess.turns.iter().enumerate() {
+        for (_ti, turn) in sess.turns.iter().enumerate() {
             messages = messages.child(user_bubble(t, &turn.question));
             let header = div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(6.))
                 .flex_wrap()
                 .child(
                     div()
@@ -2471,79 +3262,72 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
                         .child("DSH 助手"),
                 )
                 .when(!turn.trace.is_empty(), |d| {
-                    d.child(tag(t, format!("轨迹 {} 条", turn.trace.len()), t.muted))
+                    d.child(ro_badge(t, format!("{} 步轨迹", turn.trace.len())))
                 });
             let mut col = div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(5.))
                 .flex_1()
                 .min_w(px(0.))
                 .child(header);
             if turn.answer.trim().is_empty() {
                 col = col.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
                         .w_full()
                         .min_w(px(0.))
                         .p(px(10.))
                         .rounded(px(10.))
                         .bg(rgb(t.surface2))
                         .border_1()
-                        .border_color(rgb(t.warn))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(t.muted))
-                                .child("（该轮没有可见回复：可能已取消、失败或尚未完成；可重新提问恢复。）"),
-                        ),
+                        .border_color(rgb(t.border_soft))
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.muted))
+                        .child("该轮未产生可见回复（可能已取消或中断），可重新提问。"),
                 );
             } else {
-                let answer_md = div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .bg(rgb(t.surface2))
-                    .border_1()
-                    .border_color(rgb(t.border_soft))
-                    .child(markdown_view(
-                        t,
-                        eid(format!("dsh-turn-{}-{ti}", sess.id)),
-                        turn.answer.clone(),
-                    ));
-                col = col.child(answer_md);
+                col = col.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .p(px(11.))
+                        .rounded(px(10.))
+                        .bg(rgb(t.surface2))
+                        .border_1()
+                        .border_color(rgb(t.border_soft))
+                        .child(crate::markdown::render_markdown(t, &turn.answer, 12.5)),
+                );
                 if data.show_trace && !turn.trace.is_empty() {
                     col = col.child(trace_box(t, &turn.trace[..turn.trace.len().min(12)]));
                 }
             }
-            let answer_box = div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(8.))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(24.))
-                        .h(px(24.))
-                        .flex_none()
-                        .rounded(px(7.))
-                        .bg(rgb(t.accent_soft))
-                        .text_color(rgb(t.accent_text))
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .child("AI"),
-                )
-                .child(col);
-            messages = messages.child(answer_box);
+            messages = messages.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.))
+                            .h(px(24.))
+                            .flex_none()
+                            .rounded(px(7.))
+                            .bg(rgb(t.accent_soft))
+                            .text_color(rgb(t.accent_text))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("AI"),
+                    )
+                    .child(col),
+            );
         }
     }
+
     if let Some(busy) = &data.busy {
         if busy_active {
             messages = messages.child(user_bubble(t, &busy.question));
@@ -2553,90 +3337,84 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
                 busy.trace.clone()
             };
             let status_text = if busy.cancel_requested {
-                "正在取消并等待运行时回收子进程…".to_string()
+                "正在取消…".to_string()
             } else {
-                format!("运行中 {}s · 等待 DSH 运行时输出", busy.elapsed_secs)
+                format!("思考中 {}s", busy.elapsed_secs)
             };
-            let live = div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(8.))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .w(px(24.))
-                        .h(px(24.))
-                        .flex_none()
-                        .rounded(px(7.))
-                        .bg(rgb(t.accent_soft))
-                        .text_color(rgb(t.accent_text))
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .child("AI"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.))
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.accent_text))
-                                        .child("DSH 助手"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(t.accent))
-                                        .child(status_text),
-                                )
-                                .when(!busy.trace.is_empty(), |d| {
-                                    d.child(tag(t, format!("轨迹 {} 条", busy.trace.len()), t.muted))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(px(0.))
-                                .p(px(10.))
-                                .rounded(px(10.))
-                                .bg(rgb(t.surface2))
-                                .border_1()
-                                .border_color(rgb(t.accent))
-                                .when(!busy.answer.is_empty(), |d| {
-                                    d.child(markdown_view(t, eid("dsh-live-answer"), busy.answer.clone()))
-                                })
-                                .when(busy.answer.is_empty(), |d| {
-                                    d.child(
+            messages = messages.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.))
+                            .h(px(24.))
+                            .flex_none()
+                            .rounded(px(7.))
+                            .bg(rgb(t.accent_soft))
+                            .text_color(rgb(t.accent_text))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("AI"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(t.muted))
-                                            .child(if busy.cancel_requested {
-                                                "正在取消：忽略后续回调并在完成后从磁盘恢复会话…"
-                                            } else {
-                                                "正在调用 DSH 运行时（模型思考 / 工具循环 / 技能加载 / 等待授权工具结果）…"
-                                            }),
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(t.accent_text))
+                                            .child("DSH 助手"),
                                     )
-                                }),
-                        )
-                        .when(!recent_trace.is_empty(), |d| d.child(trace_box(t, &recent_trace))),
-                );
-            messages = messages.child(live);
+                                    .child(status_indicator(t, t.warn, status_text)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .p(px(11.))
+                                    .rounded(px(10.))
+                                    .bg(rgb(t.surface2))
+                                    .border_1()
+                                    .border_color(rgb(t.accent))
+                                    .when(!busy.answer.is_empty(), |d| {
+                                        d.child(crate::markdown::render_markdown(
+                                            t,
+                                            &busy.answer,
+                                            12.5,
+                                        ))
+                                    })
+                                    .when(busy.answer.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgb(t.muted))
+                                                .child("正在调用工具并生成回答…"),
+                                        )
+                                    }),
+                            )
+                            .when(data.show_trace && !recent_trace.is_empty(), |d| {
+                                d.child(trace_box(t, &recent_trace))
+                            }),
+                    ),
+            );
         } else {
             let title = data
                 .sessions
@@ -2647,7 +3425,7 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
             messages = messages.child(banner(
                 t,
                 &format!(
-                    "另一个会话「{}」正在运行 DSH 任务（{}）；可等待完成或点击停止。",
+                    "会话「{}」正在运行（{}）",
                     truncate_chars(&title, 18),
                     stop_text(busy.cancel_requested)
                 ),
@@ -2655,106 +3433,238 @@ fn render_chat_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) 
             ));
         }
     }
+
+    let mut feedback_bar: Option<Div> = None;
     if let Some(e) = &data.chat_error {
-        messages = messages.child(banner(t, e, t.warn));
-    }
-    if let Some(n) = &data.chat_notice {
-        messages = messages.child(banner(t, n, t.accent));
+        feedback_bar = Some(inline_feedback_bar(
+            t,
+            e,
+            t.up,
+            "dsh-chat-error-close",
+            |this, _: &ClickEvent, _, cx| this.dsh_dismiss_chat_error(cx),
+            cx,
+        ));
+    } else if let Some(n) = &data.chat_notice {
+        feedback_bar = Some(inline_feedback_bar(
+            t,
+            n,
+            t.good,
+            "dsh-chat-notice-close",
+            |this, _: &ClickEvent, _, cx| this.dsh_dismiss_chat_notice(cx),
+            cx,
+        ));
     }
 
     let composer = {
         let has_busy = data.busy.is_some();
         let cancel_requested = data.busy.as_ref().map(|b| b.cancel_requested).unwrap_or(false);
-        let mut row = div().flex().flex_row().items_end().gap(px(6.)).w_full();
+        let mut row = div().flex().flex_row().items_end().gap(px(8.)).w_full();
         if let Some(input) = data.chat_input.clone() {
             row = row.child(div().flex_1().min_w(px(0.)).child(input));
         }
         if has_busy {
             row = row.child(
-                btn_icon(t, "dsh-stop", Icon::Stop, stop_text(cancel_requested), false, cancel_requested)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_stop(cx))),
+                btn_icon(
+                    t,
+                    "dsh-stop",
+                    Icon::Stop,
+                    stop_text(cancel_requested),
+                    false,
+                    cancel_requested,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_stop(cx))),
             );
         } else {
             row = row.child(
-                btn(t, "dsh-send", "发送", true, !data.model_ready)
+                primary_btn(t, "dsh-send", "发送", !data.model_ready)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_send(cx))),
             );
         }
-        row
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(rgb(t.border_soft))
+            .child(row)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.faint))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child("知识库与记忆可能随授权工具结果发送给 DSH 模型"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.faint))
+                            .whitespace_nowrap()
+                            .flex_none()
+                            .child("Ctrl+Enter 发送 · Enter 换行"),
+                    ),
+            )
     };
+
+    let main_pane = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.))
+        .child(toolbar)
+        .when_some(feedback_bar, |d, bar| d.child(bar))
+        .child(messages)
+        .child(composer);
 
     div()
         .flex()
         .flex_row()
-        .gap(px(10.))
         .w_full()
         .flex_1()
-        .min_h(px(400.))
+        .min_h(px(580.))
         .child(session_sidebar)
+        .child(main_pane)
+}
+
+/// 全宽三栏资产工作台（助理与资产模式隐藏右侧辅助栏，占满 100% 宽度）。
+pub fn render_assets_workbench(app: &mut VernierApp, t: Theme, cx: &mut Context<VernierApp>) -> Div {
+    let mut data = snapshot(&app.dsh);
+    let ready = model_ready(&app.settings);
+    data.model_ready = ready;
+    data.allowed_models = {
+        let cfg = app.settings.agent_dsh();
+        cfg.models
+            .iter()
+            .filter(|m| cfg.is_allowed(&m.provider, &m.model))
+            .map(|m| m.label())
+            .collect()
+    };
+    let asset_raw_now = app.dsh.asset_raw_input.read(cx).value.clone();
+    let asset_body_now = app.dsh.asset_body_input.read(cx).value.clone();
+    data.asset_dirty = app.dsh.asset_is_dirty_with(&asset_raw_now, &asset_body_now);
+    data.asset_external_changed = app.dsh.asset_external_changed();
+
+    let kind = data.asset_tab.kind();
+    let kind_label = data.asset_tab.label();
+
+    // 在可视化模式下，从当前原文草稿解析正在编辑的元数据（实时反映暂存勾选）
+    let selected_asset: Option<Asset> = data.asset_selected.as_ref().and_then(|id| {
+        if !asset_raw_now.trim().is_empty() {
+            if let Ok(parsed) = app.dsh.library.parse(kind, id, &asset_raw_now) {
+                return Some(parsed);
+            }
+        }
+        data.asset_list.iter().find(|a| &a.id == id).cloned()
+    });
+
+    // ---------------------------------------------------------------- 左栏：资产导航
+    let counts = (
+        app.dsh.assistants.len(),
+        app.dsh.skills.len(),
+        app.dsh.subagents.len(),
+        app.dsh.teams.len(),
+    );
+    let cat_btn = |id: &'static str, tab: AssetTab, label: &'static str, count: usize, cx: &mut Context<VernierApp>| {
+        let active = data.asset_tab == tab;
+        div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .flex_1()
+            .min_w(px(0.))
+            .px(px(9.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .bg(rgb(if active {
+                if t.is_dark() { t.surface3 } else { t.surface }
+            } else {
+                t.surface2
+            }))
+            .border_1()
+            .border_color(rgb(if active { t.accent } else { t.border_soft }))
+            .cursor_pointer()
+            .hover(move |s| {
+                if active { s } else { s.bg(rgb(t.surface3)) }
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_set_asset_tab(tab, cx)))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(rgb(if active { t.accent_text } else { t.text }))
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(10.5))
+                    .text_color(rgb(if active { t.accent_text } else { t.faint }))
+                    .child(format!("{count}")),
+            )
+    };
+
+    let cat_grid = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .w_full()
+        .p(px(12.))
+        .border_b_1()
+        .border_color(rgb(t.border_soft))
         .child(
             div()
                 .flex()
-                .flex_col()
+                .flex_row()
                 .gap(px(6.))
-                .flex_1()
-                .min_w(px(0.))
-                .child(active_header)
-                .child(rename_row)
-                .child(divider(t))
-                .child(messages)
-                .child(divider(t))
-                .child(composer)
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(t.faint))
-                        .child("每轮独占会话；回复由运行时直接落盘，界面不会重复追加。取消或失败后会从磁盘恢复会话并保留可重试问题。"),
-                ),
-        )
-}
-
-fn render_assets_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>) -> Div {
-    let kind = data.asset_tab.kind();
-    let kind_label = data.asset_tab.label();
-    let selected_asset = data
-        .asset_selected
-        .as_ref()
-        .and_then(|id| data.asset_list.iter().find(|a| &a.id == id))
-        .cloned();
-
-    let tab_switch = seg_group(t)
-        .child(
-            seg_btn(t, "dsh-asset-tab-assistant", "助理", data.asset_tab == AssetTab::Assistants)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_set_asset_tab(AssetTab::Assistants, cx))),
+                .w_full()
+                .child(cat_btn("dsh-asset-tab-assistant", AssetTab::Assistants, "助理", counts.0, cx))
+                .child(cat_btn("dsh-asset-tab-skill", AssetTab::Skills, "技能", counts.1, cx)),
         )
         .child(
-            seg_btn(t, "dsh-asset-tab-skill", "技能", data.asset_tab == AssetTab::Skills)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_set_asset_tab(AssetTab::Skills, cx))),
-        )
-        .child(
-            seg_btn(t, "dsh-asset-tab-subagent", "子代理", data.asset_tab == AssetTab::Subagents)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_set_asset_tab(AssetTab::Subagents, cx))),
-        )
-        .child(
-            seg_btn(t, "dsh-asset-tab-team", "团队", data.asset_tab == AssetTab::Teams)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_set_asset_tab(AssetTab::Teams, cx))),
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.))
+                .w_full()
+                .child(cat_btn("dsh-asset-tab-subagent", AssetTab::Subagents, "子代理", counts.2, cx))
+                .child(cat_btn("dsh-asset-tab-team", AssetTab::Teams, "团队", counts.3, cx)),
         );
 
     let mut asset_rows = div()
         .id("dsh-asset-list")
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(3.))
         .w_full()
-        .h(px(190.))
+        .flex_1()
+        .min_h(px(260.))
+        .p(px(8.))
         .overflow_y_scroll();
     if data.asset_list.is_empty() {
         asset_rows = asset_rows.child(
             div()
-                .p(px(6.))
-                .text_size(px(11.))
+                .px(px(8.))
+                .py(px(14.))
+                .text_size(px(11.5))
                 .text_color(rgb(t.faint))
-                .child(format!("暂无{kind_label}资产；可新建或点击「重置默认」")),
+                .child(format!("暂无{kind_label}")),
         );
     }
     for asset in &data.asset_list {
@@ -2765,48 +3675,62 @@ fn render_assets_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>
         } else {
             asset.name.clone()
         };
+        let is_default = asset.id == DEFAULT_ASSISTANT_ID && kind == Kind::Assistant;
         asset_rows = asset_rows.child(
             div()
                 .id(eid(format!("dsh-asset-{}", asset.id)))
+                .relative()
                 .flex()
                 .flex_col()
-                .gap(px(1.))
+                .gap(px(2.))
                 .w_full()
-                .px(px(7.))
-                .py(px(5.))
-                .rounded(px(6.))
-                .bg(rgb(if active { t.accent_soft } else { t.surface }))
-                .border_1()
-                .border_color(rgb(if active { t.accent } else { t.border_soft }))
+                .pl(px(12.))
+                .pr(px(9.))
+                .py(px(8.))
+                .rounded(px(7.))
+                .bg(rgb(if active { t.accent_soft } else { t.surface2 }))
                 .cursor_pointer()
-                .hover(move |s| s.bg(rgb(t.surface3)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_select_asset(id.clone(), cx)))
+                .hover(move |s| s.bg(rgb(if active { t.accent_soft } else { t.surface3 })))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dsh_select_asset(id.clone(), cx)
+                }))
+                .when(active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.))
+                            .top(px(6.))
+                            .bottom(px(6.))
+                            .w(px(3.))
+                            .rounded(px(2.))
+                            .bg(rgb(t.accent)),
+                    )
+                })
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(4.))
+                        .justify_between()
+                        .gap(px(5.))
                         .w_full()
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .text_size(px(11.5))
-                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(if active { t.accent_text } else { t.text }))
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .child(truncate_chars(&name, 14)),
                         )
-                        .when(asset.id == DEFAULT_ASSISTANT_ID && kind == Kind::Assistant, |d| {
-                            d.child(tag(t, "默认", t.accent))
-                        }),
+                        .when(is_default, |d| d.child(ro_badge(t, "默认"))),
                 )
                 .child(
                     div()
                         .font_family("JetBrains Mono")
-                        .text_size(px(9.5))
+                        .text_size(px(10.))
                         .text_color(rgb(t.faint))
                         .whitespace_nowrap()
                         .overflow_hidden()
@@ -2815,203 +3739,515 @@ fn render_assets_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>
         );
     }
 
-    let left = div()
+    // 按需展开的内联新建 / 复制条（平时收起！）
+    let inline_create = data.create_mode.as_ref().map(|mode| {
+        let heading = match mode {
+            CreateMode::New => format!("新建{kind_label}"),
+            CreateMode::Duplicate(src) => format!("复制 {src}"),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .p(px(10.))
+            .bg(rgb(t.surface))
+            .border_t_1()
+            .border_color(rgb(t.border_soft))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.text))
+                    .child(heading),
+            )
+            .when_some(data.asset_id_input.clone(), |d, input| {
+                d.child(div().w_full().child(input))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.))
+                    .w_full()
+                    .child(
+                        div()
+                            .id("dsh-create-confirm")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .py(px(4.5))
+                            .rounded(px(6.))
+                            .bg(rgb(t.accent_soft))
+                            .border_1()
+                            .border_color(rgb(t.accent))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.accent_text))
+                            .cursor_pointer()
+                            .hover(move |s| s.opacity(0.9))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.dsh_confirm_create(cx)
+                            }))
+                            .child("确认"),
+                    )
+                    .child(
+                        ghost_btn(t, "dsh-create-cancel", "取消", false).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.dsh_cancel_create(cx),
+                        )),
+                    ),
+            )
+    });
+
+    let left_col = div()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .w(px(228.))
+        .w(px(244.))
         .flex_none()
-        .p(px(8.))
-        .rounded(px(9.))
         .bg(rgb(t.surface2))
-        .border_1()
-        .border_color(rgb(t.border_soft))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .child(tab_switch)
-                .child(tag(t, format!("{} 项", data.asset_list.len()), t.muted)),
-        )
+        .border_r_1()
+        .border_color(rgb(t.border))
+        .child(cat_grid)
+        .child(asset_rows)
+        .when_some(inline_create, |d, bar| d.child(bar))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(6.))
                 .w_full()
+                .p(px(10.))
+                .border_t_1()
+                .border_color(rgb(t.border_soft))
                 .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(t.faint))
-                        .child("新 / 复制目标 ID（字母数字、-、_；技能 kebab-case）"),
-                )
-                .child(
-                    data.asset_id_input
-                        .clone()
-                        .map(|i| div().w_full().child(i))
-                        .unwrap_or_else(|| div()),
+                    ghost_btn(t, "dsh-asset-new", "+ 新建", false)
+                        .w_full()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.dsh_open_create_new(cx)
+                        })),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(5.))
+                        .justify_center()
                         .w_full()
+                        .pt(px(2.))
                         .child(
-                            btn(t, "dsh-asset-new", "新建", false, false)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_new_asset(cx))),
-                        )
-                        .child(
-                            btn(t, "dsh-asset-dup", "复制", false, selected_asset.is_none())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_duplicate_asset(cx))),
+                            subtle_link_btn(t, "dsh-asset-reset", "重置默认", t.muted).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_reset_assets(cx)),
+                            ),
                         ),
                 ),
-        )
-        .child(divider(t))
-        .child(asset_rows)
-        .child(divider(t))
+        );
+
+    // ---------------------------------------------------------------- 中栏：统一详情顶栏 + 主画布
+    let is_raw = data.asset_editor_mode == AssetEditorMode::Raw;
+    let is_skill = kind == Kind::Skill;
+    let can_delete = selected_asset
+        .as_ref()
+        .map(|a| !(kind == Kind::Assistant && a.id == DEFAULT_ASSISTANT_ID))
+        .unwrap_or(false);
+
+    let mut head_left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .flex_1()
+        .min_w(px(0.));
+    if let Some(asset) = &selected_asset {
+        let display_name = if asset.name.trim().is_empty() {
+            asset.id.as_str()
+        } else {
+            asset.name.as_str()
+        };
+        head_left = head_left
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(t.text))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(display_name.to_string()),
+            )
+            .child(ro_mono_badge(t, asset.id.clone()))
+            .child(ro_badge(t, kind_label))
+            .when(data.asset_dirty, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .flex_none()
+                        .child(status_dot(t.warn))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.warn))
+                                .whitespace_nowrap()
+                                .child("未保存"),
+                        ),
+                )
+            });
+    } else {
+        head_left = head_left.child(
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(t.faint))
+                .child(format!("未选择{kind_label}")),
+        );
+    }
+
+    let head_right = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .flex_none()
         .child(
+            calm_seg_group(t)
+                .child(
+                    calm_seg_btn(t, "dsh-mode-visual", "可视化", !is_raw).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.dsh_set_editor_mode(AssetEditorMode::Visual, cx)
+                        },
+                    )),
+                )
+                .child(
+                    calm_seg_btn(t, "dsh-mode-raw", "Markdown 原文", is_raw).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.dsh_set_editor_mode(AssetEditorMode::Raw, cx)
+                        },
+                    )),
+                ),
+        )
+        .when(is_raw || data.asset_dirty, |d| {
+            d.child(
+                ghost_btn(t, "dsh-asset-reload", "重新加载", selected_asset.is_none())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_reload_asset(cx))),
+            )
+        })
+        .child(
+            ghost_btn(t, "dsh-asset-dup", "复制", selected_asset.is_none())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_open_create_dup(cx))),
+        )
+        .child(
+            danger_btn(t, "dsh-asset-delete", "删除", !can_delete)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_delete_asset(cx))),
+        )
+        .child(
+            primary_btn(t, "dsh-asset-save", "保存", selected_asset.is_none())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_save_unified(cx))),
+        );
+
+    let detail_header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .w_full()
+        .px(px(16.))
+        .py(px(11.))
+        .border_b_1()
+        .border_color(rgb(t.border_soft))
+        .child(head_left)
+        .child(head_right);
+
+    // 按需反馈条（无消息时不占任何空间）
+    let mut feedback_bar: Option<Div> = None;
+    if data.asset_external_changed && selected_asset.is_some() {
+        feedback_bar = Some(inline_feedback_bar(
+            t,
+            "磁盘文件已被外部修改，请点击「重新加载」更新后再保存。",
+            t.up,
+            "dsh-asset-feedback-close",
+            |this, _: &ClickEvent, _, cx| this.dsh_dismiss_asset_feedback(cx),
+            cx,
+        ));
+    } else if let Some(e) = &data.asset_error {
+        feedback_bar = Some(inline_feedback_bar(
+            t,
+            e,
+            t.up,
+            "dsh-asset-feedback-close",
+            |this, _: &ClickEvent, _, cx| this.dsh_dismiss_asset_feedback(cx),
+            cx,
+        ));
+    } else if let Some(n) = &data.asset_notice {
+        feedback_bar = Some(inline_feedback_bar(
+            t,
+            n,
+            t.good,
+            "dsh-asset-feedback-close",
+            |this, _: &ClickEvent, _, cx| this.dsh_dismiss_asset_feedback(cx),
+            cx,
+        ));
+    }
+
+    // 主画布内容
+    let canvas_area = if selected_asset.is_none() {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .child(empty_state(t, &format!("从左侧选择{kind_label}，或点击新建")))
+    } else if is_raw {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_w(px(0.))
+            .w_full()
+            .p(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child("Markdown 原文"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(t.faint))
+                            .child("保存前自动校验，失败不覆盖原文件"),
+                    ),
+            );
+        if let Some(input) = data.asset_raw_input.clone() {
+            col = col.child(div().w_full().min_w(px(0.)).flex_1().child(input));
+        }
+        col.child(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(5.))
+                .justify_end()
                 .w_full()
                 .child(
-                    btn(t, "dsh-asset-reset", "重置默认", false, false)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_reset_assets(cx))),
-                )
-                .child(
-                    btn(t, "dsh-asset-delete", "删除当前", false, selected_asset.is_none())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_delete_asset(cx))),
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(t.faint))
+                        .child("Ctrl+Enter 保存"),
                 ),
-        );
-
-    let mut editor_head = div().flex().flex_row().items_center().gap(px(5.)).w_full().flex_wrap();
-    if let Some(asset) = &selected_asset {
-        editor_head = editor_head
+        )
+    } else {
+        let prompt_title = match kind {
+            Kind::Assistant => "助手方法与规则",
+            Kind::Skill => "技能说明",
+            Kind::Subagent => "子代理提示词",
+            Kind::Team => "团队综合指令",
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .min_w(px(0.))
+            .w_full()
+            .p(px(18.))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(120.))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(t.text))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(format!(
-                        "{} · {} ({})",
-                        kind_label,
-                        if asset.name.trim().is_empty() { asset.id.as_str() } else { asset.name.as_str() },
-                        asset.id
-                    )),
-            )
-            .child(tag(t, format!("原文编辑 {}", asset.id), t.accent));
-        if kind == Kind::Assistant {
-            let skills_txt = if asset.skills.is_empty() {
-                "未挂载技能".to_string()
-            } else {
-                format!("挂载技能：{}", asset.skills.join("、"))
-            };
-            editor_head = editor_head.child(tag(t, skills_txt, if asset.skills.is_empty() { t.muted } else { t.good }));
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.text))
+                            .child(prompt_title),
+                    )
+                    .when(is_skill, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.faint))
+                                .child("元数据可在「Markdown 原文」中编辑"),
+                        )
+                    }),
+            );
+        if let Some(input) = data.asset_body_input.clone() {
+            col = col.child(div().w_full().min_w(px(0.)).flex_1().child(input));
         }
-    } else {
-        editor_head = editor_head.child(
+        col.child(
             div()
-                .text_size(px(12.))
-                .text_color(rgb(t.faint))
-                .child(format!("未选择{kind_label}；请从左侧选择，或新建/重置默认")),
-        );
-    }
-    if let Some(asset) = &selected_asset {
-        let mut meta = div().flex().flex_row().items_center().gap(px(4.)).flex_wrap().w_full();
-        meta = meta
-            .child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("元数据："))
-            .child(tag(
-                t,
-                format!(
-                    "tools {}",
-                    if asset.tools.is_empty() {
-                        "未指定".to_string()
-                    } else {
-                        asset.tools.join(", ")
-                    }
+                .flex()
+                .flex_row()
+                .justify_end()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(t.faint))
+                        .child("Ctrl+Enter 保存"),
                 ),
-                t.muted,
-            ));
-        if let Some(model) = &asset.model {
-            if !model.trim().is_empty() {
-                meta = meta.child(tag(t, format!("model {}", model.trim()), t.muted));
+        )
+    };
+
+    // ---------------------------------------------------------------- 右栏：能力与配置（仅可视化 + 非技能）
+    let show_right = !is_raw && !is_skill && selected_asset.is_some();
+    let right_col = if show_right {
+        let asset = selected_asset.as_ref().unwrap();
+        let mut panel = div()
+            .id("dsh-asset-config-scroll")
+            .flex()
+            .flex_col()
+            .w(px(368.))
+            .flex_none()
+            .border_l_1()
+            .border_color(rgb(t.border_soft))
+            .bg(rgb(t.surface))
+            .overflow_y_scroll();
+
+        // 1. 模型偏好
+        let follow_active = asset
+            .model
+            .as_deref()
+            .map(|m| m.trim().is_empty())
+            .unwrap_or(true);
+        let mut model_chips = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .w_full()
+            .child(
+                toggle_chip(t, "dsh-asset-model-default", "跟随默认", follow_active).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_set_asset_model(None, cx)),
+                ),
+            );
+        for model in &data.allowed_models {
+            let selected = asset
+                .model
+                .as_deref()
+                .map(|m| m.trim() == model.as_str())
+                .unwrap_or(false);
+            let m = model.clone();
+            let display = truncate_chars(&short_model_name(model), 28);
+            model_chips = model_chips.child(
+                toggle_chip(t, eid(format!("dsh-asset-model-{model}")), display, selected).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.dsh_set_asset_model(Some(m.clone()), cx)
+                    }),
+                ),
+            );
+        }
+        if let Some(cur) = asset
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            if !data.allowed_models.iter().any(|m| m == cur) {
+                let display = truncate_chars(cur, 22);
+                model_chips = model_chips.child(
+                    toggle_chip_danger(
+                        t,
+                        "dsh-asset-model-clear",
+                        format!("未允许：{display} ×"),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.dsh_set_asset_model(None, cx)
+                    })),
+                );
             }
         }
-        if !asset.subagents.is_empty() {
-            meta = meta.child(tag(t, format!("subagents {}", asset.subagents.join(", ")), t.muted));
-        }
-        editor_head = editor_head.child(meta);
-    }
-
-    let mut editor_col = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .flex_1()
-        .min_w(px(0.))
-        .child(editor_head);
-    if let Some(n) = &data.asset_notice {
-        editor_col = editor_col.child(banner(t, n, t.good));
-    }
-    if let Some(e) = &data.asset_error {
-        editor_col = editor_col.child(banner(t, e, t.warn));
-    }
-    if data.asset_dirty && selected_asset.is_some() {
-        editor_col = editor_col.child(banner(
-            t,
-            "当前资产有未保存修改：打开页面/刷新/设置变化不会覆盖草稿；切换资产、类别、新建/复制/删除/重置已被保护阻止。请保存，或点击「重新加载」放弃草稿。",
-            t.warn,
-        ));
-    }
-    if data.asset_external_changed && selected_asset.is_some() {
-        editor_col = editor_col.child(banner(
-            t,
-            "检测到磁盘原文已被外部修改（与打开/上次保存时的基线不一致）：保存、角色/团队勾选、工具/模型偏好与正文应用都会被拒绝覆盖；请先点击「重新加载」查看/采用外部版本（会丢弃当前未保存草稿），或先复制草稿。",
-            t.up,
-        ));
-    }
-    if let Some(asset) = selected_asset.as_ref() {
-        if kind == Kind::Skill {
-            editor_col = editor_col.child(
-                div()
-                    .p(px(7.))
-                    .rounded(px(7.))
-                    .bg(rgb(t.surface2))
-                    .border_1()
-                    .border_color(rgb(t.border_soft))
-                    .text_size(px(10.5))
-                    .text_color(rgb(t.muted))
-                    .child("技能使用 DSH 原生 SKILL.md 原文编辑（保留下方原文中的 description 与外部未知元数据）；助理、子代理与团队支持下方可视化选择引用、工具白名单、模型偏好与正文规则。"),
-            );
-        } else {
-            let body_label = match kind {
-                Kind::Team => "主控方法与规则（正文）",
-                Kind::Assistant => "助手方法与规则（正文）",
-                Kind::Subagent => "角色方法与规则（正文）",
-                Kind::Skill => "技能正文",
-            };
-            let ref_label = match kind {
-                Kind::Team => "团队角色（任意勾选，按 ID 去重计数）",
-                _ => "可调用子代理",
-            };
-            let mut panel = div()
+        panel = panel.child(
+            div()
                 .flex()
                 .flex_col()
-                .gap(px(7.))
+                .gap(px(10.))
                 .w_full()
-                .p(px(8.))
-                .rounded(px(8.))
-                .bg(rgb(t.surface2))
-                .border_1()
+                .p(px(16.))
+                .border_b_1()
+                .border_color(rgb(t.border_soft))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.text))
+                        .child("模型偏好"),
+                )
+                .child(model_chips),
+        );
+
+        // 2. 挂载技能
+        let mut skill_chips = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .w_full();
+        for skill in &data.all_skills {
+            let id = skill.id.clone();
+            let active = asset.skills.iter().any(|s| s == &skill.id);
+            let label = if skill.name.trim().is_empty() {
+                skill.id.clone()
+            } else {
+                skill.name.trim().to_string()
+            };
+            skill_chips = skill_chips.child(
+                toggle_chip(t, eid(format!("dsh-asset-skill-{}", skill.id)), label, active).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.dsh_toggle_asset_skill(id.clone(), cx)
+                    }),
+                ),
+            );
+        }
+        for missing in asset
+            .skills
+            .iter()
+            .filter(|s| !data.all_skills.iter().any(|x| &x.id == *s))
+        {
+            let id = missing.clone();
+            skill_chips = skill_chips.child(
+                toggle_chip_danger(
+                    t,
+                    eid(format!("dsh-asset-skill-missing-{missing}")),
+                    format!("缺失 {missing} ×"),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dsh_toggle_asset_skill(id.clone(), cx)
+                })),
+            );
+        }
+        if data.all_skills.is_empty() && asset.skills.is_empty() {
+            skill_chips = skill_chips.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.faint))
+                    .child("暂无技能"),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .w_full()
+                .p(px(16.))
+                .border_b_1()
                 .border_color(rgb(t.border_soft))
                 .child(
                     div()
@@ -3019,248 +4255,348 @@ fn render_assets_view(t: Theme, data: &DshViewData, cx: &mut Context<VernierApp>
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .w_full()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child("挂载技能"),
+                        )
+                        .child(ro_badge(t, format!("已选 {}", asset.skills.len()))),
+                )
+                .child(skill_chips),
+        );
+
+        // 3. 可调用子代理 / 团队角色（仅显示清晰中文名称）
+        let ref_title = if kind == Kind::Team {
+            "团队角色"
+        } else {
+            "可调用子代理"
+        };
+        let mut ref_chips = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .flex_wrap()
+            .w_full();
+        for sub in &data.all_subagents {
+            let id = sub.id.clone();
+            let active = asset.subagents.iter().any(|s| s == &sub.id);
+            let label = if sub.name.trim().is_empty() {
+                sub.id.clone()
+            } else {
+                sub.name.trim().to_string()
+            };
+            ref_chips = ref_chips.child(
+                toggle_chip(t, eid(format!("dsh-asset-subagent-{}", sub.id)), label, active)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.dsh_toggle_asset_subagent(id.clone(), cx)
+                    })),
+            );
+        }
+        for missing in asset
+            .subagents
+            .iter()
+            .filter(|s| !data.all_subagents.iter().any(|x| &x.id == *s))
+        {
+            let id = missing.clone();
+            ref_chips = ref_chips.child(
+                toggle_chip_danger(
+                    t,
+                    eid(format!("dsh-asset-subagent-missing-{missing}")),
+                    format!("缺失 {missing} ×"),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.dsh_toggle_asset_subagent(id.clone(), cx)
+                })),
+            );
+        }
+        if data.all_subagents.is_empty() && asset.subagents.is_empty() {
+            ref_chips = ref_chips.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.faint))
+                    .child("暂无子代理"),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .w_full()
+                .p(px(16.))
+                .border_b_1()
+                .border_color(rgb(t.border_soft))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(t.text))
+                                .child(ref_title),
+                        )
+                        .child(ro_badge(t, format!("已选 {}", asset.subagents.len()))),
+                )
+                .child(ref_chips),
+        );
+
+        // 4. 数据工具权限（默认折叠 + 6 大领域分组 + 中文标签）
+        let safe_tools = agent_mcp::tool_names();
+        let selected_safe = asset
+            .tools
+            .iter()
+            .filter(|x| safe_tools.iter().any(|s| s == *x))
+            .count();
+        let unsafe_tools: Vec<String> = asset
+            .tools
+            .iter()
+            .filter(|x| !safe_tools.iter().any(|s| s == *x))
+            .cloned()
+            .collect();
+
+        let mut tools_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .w_full()
+            .p(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(t.text))
+                                    .whitespace_nowrap()
+                                    .child("数据工具权限"),
+                            )
+                            .child(ro_badge(
+                                t,
+                                format!("{selected_safe} / {}", safe_tools.len()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.))
+                            .flex_none()
+                            .child(
+                                subtle_link_btn(t, "dsh-tools-all", "全选", t.muted).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.dsh_set_asset_tools_all(cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                subtle_link_btn(t, "dsh-tools-clear", "清空", t.muted).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.dsh_clear_asset_tools(cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                subtle_link_btn(
+                                    t,
+                                    "dsh-tools-toggle",
+                                    if data.tools_expanded { "收起 ▴" } else { "展开 ▾" },
+                                    t.accent_text,
+                                )
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.dsh_toggle_tools_expanded(cx)
+                                })),
+                            ),
+                    ),
+            );
+
+        if !unsafe_tools.is_empty() {
+            let mut bad_row = div()
+                .flex()
+                .flex_row()
+                .gap(px(5.))
+                .flex_wrap()
+                .w_full();
+            for missing in &unsafe_tools {
+                let name = missing.clone();
+                bad_row = bad_row.child(
+                    toggle_chip_danger(
+                        t,
+                        eid(format!("dsh-asset-tool-missing-{missing}")),
+                        format!("非安全：{missing} ×"),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.dsh_toggle_asset_tool(name.clone(), cx)
+                    })),
+                );
+            }
+            tools_section = tools_section.child(bad_row);
+        }
+
+        if data.tools_expanded {
+            let groups = tool_groups_for(&safe_tools);
+            let mut groups_col = div().flex().flex_col().gap(px(12.)).w_full();
+            for (gi, (group_name, members)) in groups.into_iter().enumerate() {
+                let g_sel = members
+                    .iter()
+                    .filter(|m| asset.tools.iter().any(|x| x == *m))
+                    .count();
+                let g_total = members.len();
+                let g_all = g_sel == g_total;
+                let members_for_btn = members.clone();
+                let mut chips = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(5.))
+                    .flex_wrap()
+                    .w_full();
+                for tool in members {
+                    let key = tool.clone();
+                    let active = asset.tools.iter().any(|x| x == &tool);
+                    chips = chips.child(
+                        toggle_chip(
+                            t,
+                            eid(format!("dsh-asset-tool-{tool}")),
+                            tool_zh_label(&tool),
+                            active,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.dsh_toggle_asset_tool(key.clone(), cx)
+                        })),
+                    );
+                }
+                groups_col = groups_col.child(
+                    div()
+                        .flex()
+                        .flex_col()
                         .gap(px(6.))
                         .w_full()
                         .child(
                             div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(t.text))
-                                .child("可视化编辑（仅改写对应元数据/正文，保留外部未知元数据）"),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(t.muted))
+                                                .child(group_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(10.))
+                                                .text_color(rgb(t.faint))
+                                                .child(format!("{g_sel}/{g_total}")),
+                                        ),
+                                )
+                                .child(
+                                    subtle_link_btn(
+                                        t,
+                                        eid(format!("dsh-tool-grp-{gi}")),
+                                        if g_all { "清空" } else { "全选" },
+                                        t.muted,
+                                    )
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.dsh_toggle_tool_group(members_for_btn.clone(), cx)
+                                    })),
+                                ),
                         )
-                        .child(tag(t, "修改后校验并保存", t.accent)),
-                );
-
-            // 技能引用
-            let mut skills_row = div().flex().flex_row().items_center().gap(px(4.)).flex_wrap().w_full();
-            for skill in &data.all_skills {
-                let id = skill.id.clone();
-                let active = asset.skills.iter().any(|s| s == &skill.id);
-                let label = if skill.name.trim().is_empty() { skill.id.clone() } else { skill.name.clone() };
-                skills_row = skills_row.child(
-                    chip_btn(t, eid(format!("dsh-asset-skill-{}", skill.id)), label, active)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_toggle_asset_skill(id.clone(), cx))),
+                        .child(chips),
                 );
             }
-            for missing in asset.skills.iter().filter(|s| !data.all_skills.iter().any(|x| &x.id == *s)) {
-                let id = missing.clone();
-                skills_row = skills_row.child(
-                    chip_btn(t, eid(format!("dsh-asset-skill-missing-{missing}")), format!("缺失 {missing}（点击移除）"), true)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_toggle_asset_skill(id.clone(), cx))),
-                );
-            }
-            if data.all_skills.is_empty() && asset.skills.is_empty() {
-                skills_row = skills_row.child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("暂无技能资产"));
-            }
-            panel = panel.child(
-                div().flex().flex_col().gap(px(3.)).w_full()
-                    .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child("挂载技能"))
-                    .child(skills_row),
-            );
-
-            // 子代理 / 团队角色引用
-            let mut refs_row = div().flex().flex_row().items_center().gap(px(4.)).flex_wrap().w_full();
-            for sub in &data.all_subagents {
-                let id = sub.id.clone();
-                let active = asset.subagents.iter().any(|s| s == &sub.id);
-                let label = if sub.name.trim().is_empty() { sub.id.clone() } else { format!("{} ({})", sub.name.trim(), sub.id) };
-                refs_row = refs_row.child(
-                    chip_btn(t, eid(format!("dsh-asset-subagent-{}", sub.id)), label, active)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_toggle_asset_subagent(id.clone(), cx))),
-                );
-            }
-            for missing in asset.subagents.iter().filter(|s| !data.all_subagents.iter().any(|x| &x.id == *s)) {
-                let id = missing.clone();
-                refs_row = refs_row.child(
-                    chip_btn(t, eid(format!("dsh-asset-subagent-missing-{missing}")), format!("缺失 {missing}（点击移除）"), true)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_toggle_asset_subagent(id.clone(), cx))),
-                );
-            }
-            if data.all_subagents.is_empty() && asset.subagents.is_empty() {
-                refs_row = refs_row.child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("暂无子代理资产"));
-            }
-            panel = panel.child(
-                div().flex().flex_col().gap(px(3.)).w_full()
-                    .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(ref_label))
-                    .child(refs_row),
-            );
-
-            // 工具白名单（仅列出运行时安全集合）
-            let safe_tools = agent_mcp::tool_names();
-            let mut tools_row = div().flex().flex_row().items_center().gap(px(3.)).flex_wrap().w_full();
-            for tool in &safe_tools {
-                let name = tool.clone();
-                let active = asset.tools.iter().any(|x| x == tool);
-                tools_row = tools_row.child(
-                    chip_btn(t, eid(format!("dsh-asset-tool-{tool}")), tool.clone(), active)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_toggle_asset_tool(name.clone(), cx))),
-                );
-            }
-            for missing in asset.tools.iter().filter(|x| !safe_tools.iter().any(|t| t == *x)) {
-                let name = missing.clone();
-                tools_row = tools_row.child(
-                    chip_btn(t, eid(format!("dsh-asset-tool-missing-{missing}")), format!("非安全/未知 {missing}（点击移除）"), true)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_toggle_asset_tool(name.clone(), cx))),
-                );
-            }
-            panel = panel.child(
-                div().flex().flex_col().gap(px(3.)).w_full()
-                    .child(
-                        div().flex().flex_row().items_center().gap(px(6.)).flex_wrap().w_full()
-                            .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(format!("工具白名单（{} 项安全工具；空列表=无数据权限）", safe_tools.len())))
-                            .child(tag(t, format!("已选 {}", asset.tools.len()), if asset.tools.is_empty() { t.warn } else { t.good })),
-                    )
-                    .child(
-                        div()
-                            .id("dsh-asset-tools-scroll")
-                            .max_h(px(92.))
-                            .w_full()
-                            .overflow_y_scroll()
-                            .child(tools_row),
-                    ),
-            );
-
-            // 模型偏好
-            let mut model_row = div().flex().flex_row().items_center().gap(px(4.)).flex_wrap().w_full();
-            let follow_active = asset.model.as_deref().map(|m| m.trim().is_empty()).unwrap_or(true);
-            model_row = model_row.child(
-                chip_btn(t, "dsh-asset-model-default", "跟随默认（不覆盖主控模型）", follow_active)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_set_asset_model(None, cx))),
-            );
-            for model in &data.allowed_models {
-                let selected = asset.model.as_deref().map(|m| m.trim() == model.as_str()).unwrap_or(false);
-                let m = model.clone();
-                model_row = model_row.child(
-                    chip_btn(t, eid(format!("dsh-asset-model-{model}")), model.clone(), selected)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.dsh_set_asset_model(Some(m.clone()), cx))),
-                );
-            }
-            if let Some(cur) = asset.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-                if !data.allowed_models.iter().any(|m| m == cur) {
-                    let cur_s = cur.to_string();
-                    model_row = model_row.child(tag(t, format!("当前偏好 {cur_s}（未在已允许列表）"), t.warn));
-                    model_row = model_row.child(
-                        chip_btn(t, "dsh-asset-model-clear", "清除偏好", false)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_set_asset_model(None, cx))),
-                    );
-                }
-            }
-            panel = panel.child(
-                div().flex().flex_col().gap(px(3.)).w_full()
-                    .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(if data.allowed_models.is_empty() {
-                        "模型偏好（当前没有已显式允许的 DSH 模型；可保持跟随默认，或先到设置允许模型）"
-                    } else {
-                        "模型偏好（仅允许目录中已显式允许的模型；空=跟随默认）"
-                    }))
-                    .child(model_row),
-            );
-
-            // 正文 / 主控方法与规则
-            let mut body_col = div().flex().flex_col().gap(px(4.)).w_full()
-                .child(
-                    div().flex().flex_row().items_center().justify_between().gap(px(6.)).w_full()
-                        .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(body_label))
-                        .child(
-                            btn(t, "dsh-asset-apply-body", "应用正文并保存", false, false)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_apply_asset_body(cx))),
-                        ),
-                );
-            if let Some(input) = data.asset_body_input.clone() {
-                body_col = body_col.child(
-                    div()
-                        .id("dsh-asset-body-scroll")
-                        .flex()
-                        .flex_col()
-                        .max_h(px(124.))
-                        .w_full()
-                        .overflow_y_scroll()
-                        .child(input),
-                );
-            }
-            body_col = body_col.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(t.faint))
-                    .child("Ctrl+Enter 或点击按钮应用正文；不会重写 frontmatter 外部元数据。"),
-            );
-            panel = panel.child(body_col);
-            editor_col = editor_col.child(panel);
+            tools_section = tools_section.child(groups_col);
         }
-    }
-    if let Some(input) = data.asset_raw_input.clone() {
-        editor_col = editor_col.child(
+
+        panel = panel.child(tools_section);
+        Some(panel)
+    } else {
+        None
+    };
+
+    // 单一低干扰底部隐私与存储提示
+    let footer = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .px(px(16.))
+        .py(px(8.))
+        .border_t_1()
+        .border_color(rgb(t.border_soft))
+        .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .w_full()
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(t.muted))
-                        .child("Markdown 原文（元数据 + 正文；保存前重新解析校验，失败不覆盖原文件）"),
-                )
-                .child(
-                    div()
-                        .id("dsh-asset-raw-scroll")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(190.))
-                        .overflow_y_scroll()
-                        .child(input),
-                ),
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(10.5))
+                .text_color(rgb(t.faint))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child("本地存储：data_dir/dsh-agent/ · 知识库与记忆可能随授权工具结果发送给 DSH 模型"),
         );
-    }
-    editor_col = editor_col
+
+    let center_and_right = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.))
+        .child(detail_header)
+        .when_some(feedback_bar, |d, bar| d.child(bar))
         .child(
             div()
                 .flex()
                 .flex_row()
-                .items_center()
-                .gap(px(6.))
-                .w_full()
-                .flex_wrap()
-                .child(
-                    btn(t, "dsh-asset-save", "保存原文", true, selected_asset.is_none())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_save_asset(cx))),
-                )
-                .child(
-                    btn(t, "dsh-asset-reload", "重新加载", false, selected_asset.is_none())
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_reload_asset(cx))),
-                )
-                .child(
-                    chip_btn(t, "dsh-asset-back-chat", "返回对话", false)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_show_chat(cx))),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(t.faint))
-                        .child("保存前会重新解析并校验；失败不会覆盖原文件。技能仅挂载助理/团队/子代理元数据 skills 中列出的项。"),
-                ),
+                .flex_1()
+                .min_w(px(0.))
+                .child(canvas_area)
+                .when_some(right_col, |d, panel| d.child(panel)),
         )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(rgb(t.faint))
-                .child(format!(
-                    "支持助理、技能、子代理与团队编辑（技能 {} 项 / 子代理 {} 项 / 团队 {} 项）；团队可任意勾选角色，助理可勾选技能与子代理；资产保存在 data_dir/dsh-agent/。提醒：知识库与记忆可能随授权工具结果发送给 DSH 模型。",
-                    data.skills_count,
-                    data.subagents.len(),
-                    data.teams.len()
-                )),
-        );
+        .child(footer);
 
     div()
         .flex()
         .flex_row()
-        .gap(px(10.))
         .w_full()
-        .flex_1()
-        .min_h(px(420.))
-        .child(left)
-        .child(editor_col)
+        .min_h(px(620.))
+        .rounded(px(12.))
+        .bg(rgb(t.surface))
+        .border_1()
+        .border_color(rgb(t.border))
+        .shadow(card_shadow(t))
+        .overflow_hidden()
+        .child(left_col)
+        .child(center_and_right)
 }
 
 fn json_string_value(s: &str) -> String {
@@ -3388,6 +4724,23 @@ fn patch_asset_raw(
 #[cfg(test)]
 mod asset_patch_tests {
     use super::*;
+
+    #[test]
+    fn all_safe_tools_have_chinese_labels_and_domain_group() {
+        let safe = agent_mcp::tool_names();
+        assert!(!safe.is_empty());
+        for tool in &safe {
+            let label = tool_zh_label(tool);
+            assert_ne!(
+                label, tool,
+                "safe tool `{tool}` should have a Chinese label mapping"
+            );
+        }
+        let groups = tool_groups_for(&safe);
+        let grouped_total: usize = groups.iter().map(|(_, items)| items.len()).sum();
+        assert_eq!(grouped_total, safe.len());
+        assert!(!groups.iter().any(|(name, _)| *name == "其他工具"));
+    }
 
     #[test]
     fn patch_preserves_unknown_yaml_metadata_and_updates_fields() {

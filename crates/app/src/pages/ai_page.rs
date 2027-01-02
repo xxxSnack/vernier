@@ -22,17 +22,47 @@ impl VernierApp {
         let mut root = div().flex().flex_col().gap(px(14.)).w_full();
         let llm = self.settings.llm_with_proxy();
         let brand = llm.display_brand();
-        let right = if self.settings.dsh_agent_enabled {
-            div().flex().flex_row().gap(px(6.)).items_center()
-                .child(tag(t, "DSH 独立助手", t.accent))
-                .child(chip_btn(t, "ai-dsh-new-session", "新建会话", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_new_session(cx))))
-                .child(chip_btn(t, "ai-dsh-assets", "助理与资产", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_show_assets(cx))))
+        if self.settings.dsh_agent_enabled {
+            let assets_mode = self.dsh.is_assets_view();
+            let switcher = crate::dsh_ui::render_header_switcher(self, t, cx);
+            let right = crate::dsh_ui::render_header_right(self, t, cx);
+            let header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .w_full()
+                .mb(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(14.))
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .text_size(px(21.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(t.text))
+                                .whitespace_nowrap()
+                                .child("AI 助手"),
+                        )
+                        .child(switcher),
+                )
+                .child(right);
+            root = root.child(header);
+            if assets_mode {
+                let workbench = crate::dsh_ui::render_assets_workbench(self, t, cx);
+                return root.child(workbench);
+            }
         } else {
-            div().flex().flex_row().gap(px(6.))
+            let right = div().flex().flex_row().gap(px(6.))
                 .child(btn(t, "ai-export", "导出对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_chat(cx))))
-                .child(btn(t, "ai-clear", "清空对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_confirm(ConfirmDialog { title: "清空对话".into(), message: "将删除本地保存的全部 AI 对话记录，无法恢复。".into(), confirm_label: "清空".into(), danger: true, action: ConfirmAction::ClearChat }, cx))))
-        };
-        root = root.child(page_title(t, "AI 助手", "", Some(right)));
+                .child(btn(t, "ai-clear", "清空对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_confirm(ConfirmDialog { title: "清空对话".into(), message: "将删除本地保存的全部 AI 对话记录，无法恢复。".into(), confirm_label: "清空".into(), danger: true, action: ConfirmAction::ClearChat }, cx))));
+            root = root.child(page_title(t, "AI 助手", "", Some(right)));
+        }
         if !self.settings.dsh_agent_enabled && !llm.is_ready() {
             root = root.child(div().flex().flex_row().items_center().justify_between().gap(px(8.)).w_full().px(px(13.)).py(px(9.)).rounded(px(9.)).bg(rgb(t.surface)).border_1().border_color(rgb(t.warn))
                 .child(div().flex().flex_col().gap(px(2.))
@@ -134,7 +164,7 @@ impl VernierApp {
         // 右：问财选股
         let mut nl_box = div().flex().flex_col().gap(px(8.)).w_full()
             .child(div().flex().flex_row().items_center().gap(px(6.)).w_full()
-                .child(div().flex_1().child(self.nl_input.clone()))
+                .child(div().flex_1().min_w(px(0.)).child(self.nl_input.clone()))
                 .child(btn(t, "nl-run", if self.ai.nl_running { "选股中…" } else { "问财选股" }, true, self.ai.nl_running).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_nl_screen(cx)))));
         if self.ai.nl_plan.is_none() && self.ai.nl_picks.is_empty() && !self.ai.nl_running {
             nl_box = nl_box.child(
@@ -207,10 +237,10 @@ impl VernierApp {
             nl_box = nl_box.child(table_row_clickable(t, eid(format!("nl-{}", p.symbol)), &cells, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_stock(sym.clone(), cx))));
         }
         let nl_idle = self.ai.nl_plan.is_none() && self.ai.nl_picks.is_empty() && !self.ai.nl_running;
-        let nl_card = card(t).flex_1().min_w(px(420.))
+        let nl_card = card(t).w_full()
             .child(section_header(t, "问财选股", None)
                 .child(div().flex().flex_row().items_center().gap(px(5.))
-                    .child(tag(t, "自然语言选股", t.muted))
+                    .when(!self.settings.dsh_agent_enabled, |d| d.child(tag(t, "自然语言选股", t.muted)))
                     .child(chip_btn(t, "nl-ai-toggle", if self.ai.nl_ai_rerank { "AI 精选 · 开" } else { "AI 精选 · 关" }, self.ai.nl_ai_rerank).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.ai.nl_ai_rerank = !this.ai.nl_ai_rerank; cx.notify(); }))))
             )
             .child(nl_box)
@@ -279,7 +309,19 @@ impl VernierApp {
         info_card
         };
 
-        let right_col = div().flex().flex_col().gap(px(14.)).w(px(448.)).flex_none().child(nl_card).child(info_card);
-        root.child(div().flex().flex_row().flex_wrap().gap(px(14.)).items_start().w_full().child(chat_card).child(right_col))
+        let right_w = if self.settings.dsh_agent_enabled { px(396.) } else { px(448.) };
+        let right_col = div().flex().flex_col().gap(px(14.)).w(right_w).flex_none().child(nl_card).child(info_card);
+        root.child(
+            div()
+                .flex()
+                .flex_row()
+                .when(!self.settings.dsh_agent_enabled, |d| d.flex_wrap())
+                .gap(px(14.))
+                .items_start()
+                .w_full()
+                .min_w(px(0.))
+                .child(chat_card)
+                .child(right_col),
+        )
     }
 }

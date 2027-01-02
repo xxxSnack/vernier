@@ -119,8 +119,8 @@ impl VernierApp {
         });
         let stock_input = make_input(cx, "股票代码 / 名称", &stock_symbol, false);
         let kb_input = make_input(cx, "问本地知识库：如 茅台 ROE 现金流", "", false);
-        let agents_input = make_input(cx, "股票代码", &stock_symbol, false);
-        let research_input = make_input(cx, "股票代码", &stock_symbol, false);
+        let agents_input = make_input(cx, "输入股票代码，如 600519 或 300750", &stock_symbol, false);
+        let research_input = make_input(cx, "输入股票代码，如 600519 或 300750", &stock_symbol, false);
         let journal_symbol_input = make_input(cx, "股票代码", &stock_symbol, false);
         let journal_plan_input = make_input(cx, "交易计划 / 复盘笔记", "", false);
         let trade_symbol_input = make_input(cx, "股票代码", &watch_first, false);
@@ -141,7 +141,7 @@ impl VernierApp {
         let alert_symbol_input = make_input(cx, "代码，如 600519", &watch_first, false);
         let alert_threshold_input = make_input(cx, "阈值（价格/百分比/量比/路数）", "", false);
         let ai_input = make_input(cx, "问：分析贵州茅台 / 今天涨停和主线板块如何？", "", false);
-        let nl_input = make_input(cx, "例：市盈率低于20、ROE大于10%、市值100亿以上的消费/科技股", "", false);
+        let nl_input = make_input(cx, "如：PE < 20、ROE > 10% 的消费股", "", false);
         let factor_input = make_input(cx, "计算因子的股票代码", &stock_symbol, false);
         let strategy_input = make_input(cx, "回测策略 ID，如 vq01", "vq01", false);
         let trade_csv_input = make_input(cx, "同花顺导出成交记录 CSV 路径，例如 D:\\成交.xlsx.csv", "", false);
@@ -152,7 +152,6 @@ impl VernierApp {
 
         let chat = store.chat();
         let agent_history = store.list_agents();
-        let agent_latest = agent_history.first().cloned();
         let mut signal_state = SignalState::default();
         signal_state.rules = store.alerts();
         signal_state.events = store.alert_events();
@@ -199,8 +198,8 @@ impl VernierApp {
                 wf_windows: 4,
                 ..Default::default()
             },
-            agents: AgentsState { analysis: agent_latest, history: agent_history, use_llm: llm_ready, ..Default::default() },
-            research: ResearchState { use_llm: llm_ready, ..Default::default() },
+            agents: AgentsState { analysis: None, history: agent_history, use_llm: llm_ready, view: SubPageView::Home, ..Default::default() },
+            research: ResearchState { use_llm: llm_ready, view: SubPageView::Home, ..Default::default() },
             review: ReviewState { journal: journal_data, ..Default::default() },
             portfolio: PortfolioState { ledger, ..Default::default() },
             news: NewsState { report_kind: "industry".into(), ..Default::default() },
@@ -561,8 +560,9 @@ impl VernierApp {
                 if self.agents.history.is_empty() {
                     self.agents.history = self.store.list_agents();
                 }
-                if self.agents.analysis.is_none() {
-                    self.agents.analysis = self.agents.history.first().cloned();
+                if !self.agents.running && self.dsh.team.busy.is_none() {
+                    self.agents.view = SubPageView::Home;
+                    self.agents.selected_analyst = None;
                 }
                 if self.agents.perf.is_none() {
                     self.load_performance(cx);
@@ -572,8 +572,8 @@ impl VernierApp {
                 if self.research.history.is_empty() {
                     self.research.history = self.store.list_research();
                 }
-                if self.research.report.is_none() {
-                    self.research.report = self.research.history.first().cloned();
+                if !self.research.running {
+                    self.research.view = SubPageView::Home;
                 }
             }
             Page::Review => {
@@ -1717,6 +1717,8 @@ impl VernierApp {
                         this.agents.analysis = Some(analysis);
                         this.agents.perf = Some(perf);
                         this.agents.history = this.store.list_agents();
+                        this.agents.selected_analyst = None;
+                        this.agents.view = SubPageView::Report;
                         this.agents.error = None;
                     }
                     Err(e) => this.agents.error = Some(e),
@@ -1758,6 +1760,7 @@ impl VernierApp {
                     Ok((report, history)) => {
                         this.research.report = Some(report);
                         this.research.history = history;
+                        this.research.view = SubPageView::Report;
                         this.research.error = None;
                     }
                     Err(e) => this.research.error = Some(e),
