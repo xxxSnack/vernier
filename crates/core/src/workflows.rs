@@ -87,7 +87,7 @@ pub fn screen_custom_live(
 pub fn screen_live_ai(svc: &MarketService, llm: &LlmConfig, strategy_id: &str) -> Result<(Vec<ScreenPick>, ScreenSummary), String> {
     let (picks, mut summary) = screen_live(svc, strategy_id)?;
     if !llm.is_ready() {
-        return Err("请先在设置中配置 DeepSeek API Key".into());
+        return Err(llm.not_ready_error());
     }
     let (rp, note) = crate::ai::rerank_picks(svc, llm, picks)?;
     summary.notes.push(note);

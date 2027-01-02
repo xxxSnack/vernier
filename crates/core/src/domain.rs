@@ -613,6 +613,9 @@ pub struct AgentAnalysis {
     /// 工具/数据调用轨迹（真实数据源与阶段状态）。
     #[serde(default)]
     pub trace: Vec<AgentTraceStep>,
+    /// 多智能体分析师 LLM 成功次数（显式计数；旧持久化记录缺省为 0）。
+    #[serde(default)]
+    pub llm_roles_ok: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

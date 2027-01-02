@@ -5,7 +5,7 @@
 //! - MCP：POST /mcp，Streamable HTTP 风格 JSON-RPC 2.0（initialize / tools/list / tools/call）
 //! - 默认只读：所有工具都是查询/计算，不提供写操作；令牌写入 data/local-api.json
 
-use crate::catalog::{factor_catalog, tool_registry};
+use crate::catalog::{factor_catalog, tool_registry_for};
 use crate::domain::*;
 use crate::llm::LlmConfig;
 use crate::providers::service::MarketService;
@@ -180,7 +180,7 @@ fn route(req: &Request, svc: &Arc<MarketService>, store: &Arc<Store>) -> (u16, V
         return handle_mcp(&req.body, svc, store);
     }
     if path == "/api/v1/tools" {
-        let tools = tool_registry();
+        let tools = tool_registry_for(&store.settings().llm);
         return (200, json!({"count": tools.len(), "tools": tools}));
     }
     if path == "/api/v1/strategies" {
@@ -296,7 +296,8 @@ fn handle_mcp(body: &[u8], svc: &Arc<MarketService>, store: &Arc<Store>) -> (u16
         })),
         "ping" => ok(json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = tool_registry()
+            let llm_cfg = store.settings().llm;
+            let tools: Vec<Value> = tool_registry_for(&llm_cfg)
                 .into_iter()
                 .map(|t| {
                     let mut props = serde_json::Map::new();
@@ -546,7 +547,7 @@ pub fn dispatch_tool(name: &str, args: &Value, svc: &Arc<MarketService>, store: 
             let strategy = arg_str(args, "strategy").unwrap_or_else(|| "balanced_alpha".into());
             let cfg = settings.llm_with_proxy();
             let (picks, summary) = workflows::screen_live_ai(svc, &cfg, &strategy)?;
-            Ok(json!({"summary": summary, "picks": picks, "llm_model": cfg.model}))
+            Ok(json!({"summary": summary, "picks": picks, "llm_model": cfg.model_label(), "llm_mode": cfg.mode.as_str()}))
         }
         "nl_screen" | "ai_nl_screen" => {
             let query = arg_str(args, "query").or_else(|| arg_str(args, "q")).unwrap_or_default();
@@ -665,7 +666,8 @@ pub fn dispatch_tool(name: &str, args: &Value, svc: &Arc<MarketService>, store: 
             let mut history = store.chat();
             history.push(crate::ai::ChatTurn { role: "user".into(), content: msg, time: crate::util::now_str() });
             let reply = crate::ai::chat(svc, &settings, &history)?;
-            Ok(json!({"reply": reply, "model": settings.llm_with_proxy().model, "time": crate::util::now_str()}))
+            let llm_cfg = settings.llm_with_proxy();
+            Ok(json!({"reply": reply, "model": llm_cfg.model_label(), "mode": llm_cfg.mode.as_str(), "time": crate::util::now_str()}))
         }
         "ai_stock_comment" => {
             let code = code_or_default(args, store);
@@ -676,7 +678,13 @@ pub fn dispatch_tool(name: &str, args: &Value, svc: &Arc<MarketService>, store: 
             let ledger = store.ledger(settings.initial_cash);
             Ok(json!({"comment": crate::ai::portfolio_comment(svc, &settings, &ledger)?}))
         }
-        "ai_test" => Ok(json!({"ready": settings.llm_with_proxy().is_ready(), "model": settings.llm_with_proxy().model, "result": crate::ai::test_llm(&settings)?})),
+        "ai_test" => {
+            let llm_cfg = settings.llm_with_proxy();
+            let ready = llm_cfg.is_ready();
+            let model = llm_cfg.model_label();
+            let mode = llm_cfg.mode.as_str();
+            Ok(json!({"ready": ready, "model": model, "mode": mode, "result": crate::ai::test_llm(&settings)?}))
+        }
         other => Err(format!("未知工具：{other}")),
     }
 }

@@ -6,7 +6,7 @@
 
 use crate::decision::news_sentiment;
 use crate::domain::*;
-use crate::llm::LlmConfig;
+use crate::llm::{LlmConfig, LlmMode};
 use crate::providers::service::StockContext;
 use crate::util::{money, now_str, pct, round2};
 use serde::Deserialize;
@@ -266,6 +266,7 @@ pub fn run_agents(ctx: &StockContext, llm: Option<&LlmConfig>) -> AgentAnalysis 
 
 /// 运行完整的多智能体工作流，并把历史决策反思 / 知识库摘要作为记忆注入提示词。
 pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memory: &str) -> AgentAnalysis {
+    let llm_brand = llm.map(|c| c.short_label()).unwrap_or("LLM");
     let q = &ctx.quote;
     let ind = &ctx.indicators;
     let dash = &ctx.dashboard;
@@ -550,7 +551,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
                     }
                 }
                 Ok(_) => quality_notes.push(format!("{} LLM 返回内容不完整，保留规则结论", ROLE_PROMPTS[i].1)),
-                Err(e) => quality_notes.push(format!("{} DeepSeek 调用失败（{}），回退规则引擎", ROLE_PROMPTS[i].1, e.chars().take(80).collect::<String>())),
+                Err(e) => quality_notes.push(format!("{} {} 调用失败（{}），回退规则引擎", ROLE_PROMPTS[i].1, llm_brand, e.chars().take(80).collect::<String>())),
             }
         }
     }
@@ -582,7 +583,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
         "D"
     }
     .to_string();
-    quality_notes.push(format!("7 位分析师评分完成；数据缺口计数 {}；DeepSeek 成功角色 {}/7", total_missing, llm_roles_ok));
+    quality_notes.push(format!("7 位分析师评分完成；数据缺口计数 {}；{} 成功角色 {}/7", total_missing, llm_brand, llm_roles_ok));
 
     // 多空辩论（规则基稿；LLM 可用时覆盖内容）
     let bull_pts: Vec<String> = analysts.iter().filter(|a| a.stance == Stance::Bullish).flat_map(|a| a.points.iter().take(2).cloned()).collect();
@@ -706,6 +707,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
     // DeepSeek：辩论 / 研究经理 / 交易员 / 三方风控 / 组合经理。
     let mut llm_note = None;
     if let Some(cfg) = llm.filter(|c| c.is_ready()) {
+        let brand = cfg.short_label();
         let digest: String = analysts
             .iter()
             .map(|a| format!("- {}（{}，质量{}）：{} | {}", a.title, a.stance.label(), a.quality, a.summary, a.points.join("；")))
@@ -730,20 +732,20 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
             )
         });
         if let Ok(t) = bull_r {
-            debate[0].content = format!("多方（DeepSeek）：{t}");
+            debate[0].content = format!("多方（{brand}）：{t}");
         }
         if let Ok(t) = bear_r {
-            debate[1].content = format!("空方（DeepSeek）：{t}");
+            debate[1].content = format!("空方（{brand}）：{t}");
             debate[3].content = format!("空方追问：{}", bear_content);
         }
         if let Ok(t) = ra_r {
-            risk_debate[0].content = format!("激进风控（DeepSeek）：{t}");
+            risk_debate[0].content = format!("激进风控（{brand}）：{t}");
         }
         if let Ok(t) = rc_r {
-            risk_debate[1].content = format!("保守风控（DeepSeek）：{t}");
+            risk_debate[1].content = format!("保守风控（{brand}）：{t}");
         }
         if let Ok(t) = rn_r {
-            risk_debate[2].content = format!("中性风控（DeepSeek）：{t}");
+            risk_debate[2].content = format!("中性风控（{brand}）：{t}");
         }
         let extra = format!("多方：{}\n空方：{}\n风控：{}\n{}\n{}", debate[0].content, debate[1].content, risk_debate.iter().map(|r| r.content.clone()).collect::<Vec<_>>().join(" | "), research_plan.summary, trader.summary);
         let (mgr_r, trd_r) = std::thread::scope(|scope| {
@@ -759,7 +761,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
                 if !v.rating.trim().is_empty() {
                     research_plan.rating = v.rating.trim().to_string();
                 }
-                research_plan.summary = format!("{}（DeepSeek 研究经理）", v.summary.trim());
+                research_plan.summary = format!("{}（{brand} 研究经理）", v.summary.trim());
                 if !v.thesis.trim().is_empty() {
                     research_plan.thesis = v.thesis.trim().to_string();
                 }
@@ -782,7 +784,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
                 if !v.rating.trim().is_empty() {
                     trader.rating = v.rating.trim().to_string();
                 }
-                trader.summary = format!("{}（DeepSeek 交易员）", v.summary.trim());
+                trader.summary = format!("{}（{brand} 交易员）", v.summary.trim());
                 if !v.thesis.trim().is_empty() {
                     trader.thesis = v.thesis.trim().to_string();
                 }
@@ -802,7 +804,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
             Ok(v) if !v.summary.trim().is_empty() => {
                 let cn = if v.rating.trim().is_empty() { research_plan.rating.clone() } else { v.rating.trim().to_string() };
                 final_decision.rating = format!("{}（{}）", cn, rating_cn_to_en(&cn));
-                final_decision.summary = format!("{}（DeepSeek 组合经理）", v.summary.trim());
+                final_decision.summary = format!("{}（{brand} 组合经理）", v.summary.trim());
                 if !v.thesis.trim().is_empty() {
                     final_decision.thesis = v.thesis.trim().to_string();
                 }
@@ -821,10 +823,10 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
                 llm_note = Some(format!("{}｜{}", final_decision.rating, final_decision.summary));
             }
             Ok(_) => quality_notes.push("组合经理 LLM 返回为空，保留规则裁决".into()),
-            Err(e) => quality_notes.push(format!("组合经理 DeepSeek 调用失败（{}），保留规则裁决", e.chars().take(80).collect::<String>())),
+            Err(e) => quality_notes.push(format!("组合经理 {brand} 调用失败（{}），保留规则裁决", e.chars().take(80).collect::<String>())),
         }
         if llm_note.is_none() && llm_roles_ok > 0 {
-            llm_note = Some(format!("DeepSeek 完成 {}/7 位分析师分析，裁决保留规则结论", llm_roles_ok));
+            llm_note = Some(format!("{brand} 完成 {}/7 位分析师分析，裁决保留规则结论", llm_roles_ok));
         }
     }
 
@@ -855,7 +857,10 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
         },
         AgentTraceStep {
             stage: "多角色LLM".into(),
-            tool: "chat/completions".into(),
+            tool: match llm.map(|c| c.mode) {
+                Some(LlmMode::Dsh) => "dsh::query".into(),
+                _ => "chat/completions".into(),
+            },
             status: if llm_roles_ok > 0 { "ok".into() } else if llm.map(|c| c.is_ready()).unwrap_or(false) { "fallback".into() } else { "skipped".into() },
             detail: format!("LLM 覆盖 {}/7 角色；记忆 {} 字", llm_roles_ok, memory.chars().count()),
         },
@@ -870,7 +875,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
         symbol: q.symbol.clone(),
         name,
         generated_at: now_str(),
-        mode: if llm_roles_ok > 0 || llm_note.is_some() { format!("{} 多角色协同 + 规则校验", llm.map(|c| c.model.as_str()).unwrap_or("DeepSeek")) } else { "规则引擎（真实数据）".into() },
+        mode: if llm_roles_ok > 0 || llm_note.is_some() { format!("{} 多角色协同 + 规则校验", llm.map(|c| c.engine_label()).unwrap_or_else(|| "DeepSeek".into())) } else { "规则引擎（真实数据）".into() },
         trace,
         analysts,
         debate,
@@ -881,6 +886,7 @@ pub fn run_agents_with_memory(ctx: &StockContext, llm: Option<&LlmConfig>, memor
         quality_grade,
         quality_notes,
         llm_note,
+        llm_roles_ok,
     }
 }
 

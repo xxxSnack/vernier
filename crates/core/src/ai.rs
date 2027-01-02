@@ -26,7 +26,7 @@ fn ready_llm(settings: &Settings) -> Result<LlmConfig, String> {
     if cfg.is_ready() {
         Ok(cfg)
     } else {
-        Err("DeepSeek 未配置：请在 设置与接口 → DeepSeek 填写 API Key".into())
+        Err(cfg.not_ready_error())
     }
 }
 
@@ -387,7 +387,7 @@ pub fn rerank_picks(svc: &MarketService, cfg: &LlmConfig, mut picks: Vec<ScreenP
     for (i, p) in picks.iter_mut().enumerate() {
         p.rank = i + 1;
     }
-    let note = format!("AI 精选：DeepSeek 对前 {} 只候选打分（成功 {}/{}），final = screen_score×0.6 + llm_score×0.4 − 风险惩罚", top_n, scored, top_n);
+    let note = format!("AI 精选：{} 对前 {} 只候选打分（成功 {}/{}），final = screen_score×0.6 + llm_score×0.4 − 风险惩罚", cfg.short_label(), top_n, scored, top_n);
     Ok((picks, note))
 }
 
@@ -395,7 +395,7 @@ pub fn rerank_picks(svc: &MarketService, cfg: &LlmConfig, mut picks: Vec<ScreenP
 fn llm_brief(cfg: &LlmConfig, system: &str, user: &str) -> Result<String, String> {
     let out = cfg.complete(system, user)?;
     if out.trim().is_empty() {
-        Err("DeepSeek 返回为空".into())
+        Err(format!("{} 返回为空", cfg.short_label()))
     } else {
         Ok(out.trim().to_string())
     }

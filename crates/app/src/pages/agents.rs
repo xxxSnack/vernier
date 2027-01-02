@@ -160,10 +160,12 @@ impl VernierApp {
     pub fn page_agents(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
         let mut root = div().flex().flex_col().gap(px(14.)).w_full();
-        let llm_ready = self.settings.llm_with_proxy().is_ready();
+        let llm_cfg = self.settings.llm_with_proxy();
+        let llm_ready = llm_cfg.is_ready();
+        let brand = llm_cfg.display_brand();
         let controls = div().flex().flex_row().items_center().gap(px(6.)).flex_wrap()
             .child(div().w(px(120.)).child(self.agents_input.clone()))
-            .child(chip_btn(t, "ag-llm", if self.agents.use_llm && llm_ready { "DeepSeek · 开" } else { "DeepSeek · 关" }, self.agents.use_llm && llm_ready).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.agents.use_llm = !this.agents.use_llm; cx.notify(); })))
+            .child(chip_btn(t, "ag-llm", if self.agents.use_llm && llm_ready { format!("{brand} · 开") } else { format!("{brand} · 关") }, self.agents.use_llm && llm_ready).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.agents.use_llm = !this.agents.use_llm; cx.notify(); })))
             .child(btn(t, "ag-run", if self.agents.running { "协作中…" } else { "运行分析" }, true, self.agents.running).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_agents(cx))));
         root = root.child(page_title(t, "多智能体", "", Some(controls)));
         if let Some(e) = &self.agents.error {
@@ -188,9 +190,9 @@ impl VernierApp {
                             .text_size(px(11.))
                             .text_color(rgb(t.muted))
                             .child(if llm_ready {
-                                "7 位分析师 → 多空辩论 → 研究经理 → 交易员 → 三方风控 → 组合经理（DeepSeek 参与）"
+                                format!("7 位分析师 → 多空辩论 → 研究经理 → 交易员 → 三方风控 → 组合经理（{brand} 参与）")
                             } else {
-                                "使用规则引擎逐个分析师计算；配置 DeepSeek 后可启用大模型推理"
+                                format!("使用规则引擎逐个分析师计算；{}可启用大模型推理", if llm_cfg.mode == vernier_core::llm::LlmMode::Api { "配置 DeepSeek 后" } else { "显式允许并选择 DSH 模型后" })
                             }),
                     )
                     .child(workflow_strip(t, true)),
@@ -200,7 +202,7 @@ impl VernierApp {
                 .child(section_header(t, "投研协作流程", None).child(div().flex().flex_row().items_center().gap(px(5.))
                     .child(tag(t, "7 位分析师", t.accent))
                     .child(tag(t, "6 个阶段", t.muted))
-                    .child(tag(t, if llm_ready { "DeepSeek 可用" } else { "规则引擎" }, if llm_ready { t.good } else { t.muted }))))
+                    .child(tag(t, if llm_ready { format!("{brand} 可用") } else { "规则引擎".into() }, if llm_ready { t.good } else { t.muted }))))
                 .child(
                     div().flex().flex_col().items_center().gap(px(8.)).py(px(8.)).w_full()
                         .child(
@@ -210,7 +212,7 @@ impl VernierApp {
                         )
                         .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child("选择一只标的，启动多智能体协作研判"))
                         .child(workflow_strip(t, false))
-                        .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child("结果自动保存到历史分析；配置 DeepSeek 后可启用大模型推理。"))
+                        .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child(format!("结果自动保存到历史分析；{}可启用大模型推理。", if llm_cfg.mode == vernier_core::llm::LlmMode::Api { "配置 DeepSeek 后" } else { "显式允许并选择 DSH 模型后" })))
                         .child(div().flex().flex_row().items_center().justify_center().gap(px(6.)).flex_wrap()
                             .child(btn(t, "ag-example-600519", "分析 600519 贵州茅台", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.agents_input.update(cx, |i, cx| i.set_text("600519", cx));
@@ -229,7 +231,7 @@ impl VernierApp {
             root = root.child(agent_side_panel(t, None, self.agents.elapsed_ms));
         }
         if !llm_ready && !self.agents.running {
-            root = root.child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child("提示：当前未配置 DeepSeek API Key，多智能体与深度研究会使用规则引擎完成分析。"));
+            root = root.child(div().text_size(px(10.5)).text_color(rgb(t.faint)).child(format!("提示：{}，多智能体与深度研究会使用规则引擎完成分析。", if llm_cfg.mode == vernier_core::llm::LlmMode::Api { "当前未配置 API Key 或未启用 AI" } else { "当前 DSH 模型未显式允许/选择或未保存" })));
         }
         if let Some(a) = self.agents.analysis.clone() {
             let grade_color = t.risk_color(&a.quality_grade);
@@ -248,7 +250,7 @@ impl VernierApp {
                     .child(stat(t, "最终评级", a.final_decision.rating.clone(), Some(a.final_decision.confidence.clone()), Some(t.accent)))
                     .child(stat(t, "周期", a.final_decision.horizon.clone(), None, None))
                     .child(stat(t, "分析师", format!("{} 位", a.analysts.len()), Some(format!("质量 {}", a.quality_grade)), Some(grade_color)))
-                    .child(stat(t, "DeepSeek 角色", format!("{}/7", a.analysts.iter().filter(|x| x.evidence.iter().any(|e| e.contains("DeepSeek")) || x.summary.contains("DeepSeek")).count()), None, None)))
+                    .child(stat(t, &format!("{brand} 角色"), format!("{}/7", a.llm_roles_ok), None, None)))
                 .child(agent_metrics(t, Some(&a), self.agents.elapsed_ms))
                 .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(rgb(t.text)).child(a.final_decision.summary.clone()))
                 .child(div().text_size(px(11.5)).text_color(rgb(t.muted)).child(a.final_decision.thesis.clone()))

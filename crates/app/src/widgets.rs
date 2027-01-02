@@ -3,12 +3,13 @@
 use crate::theme::Theme;
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, font, point, px, quad, rgba, rgb, transparent_black, App, BorderStyle, BoxShadow, Div, FontWeight, PathBuilder, SharedString, Stateful, TextRun, Window,
+    canvas, div, font, point, px, quad, rgba, rgb, transparent_black, App, BorderStyle, BoxShadow, Div, ElementId, FontWeight, PathBuilder, SharedString, Stateful, TextRun, Window,
 };
 use vernier_core::domain::Bar;
 use gpui_component::kbd::Kbd;
 use gpui_component::skeleton::Skeleton as GcSkeleton;
 use gpui_component::tag::Tag;
+use gpui_component::text::TextView;
 
 pub fn card_shadow(t: Theme) -> Vec<BoxShadow> {
     if t.is_dark() {
@@ -354,8 +355,8 @@ pub fn table_header(t: Theme, cols: &[(&str, f32, bool)]) -> Div {
         .rounded(px(7.))
         .bg(rgb(t.surface2));
     for (name, width, flex) in cols {
-        let mut c = div().text_size(px(11.)).text_color(rgb(t.muted)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(name.to_string());
-        c = if *flex { c.flex_1() } else { c.w(px(*width)).flex_none() };
+        let mut c = div().text_size(px(11.)).text_color(rgb(t.muted)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().pr(px(8.)).child(name.to_string());
+        c = if *flex { c.flex_1().min_w(px(0.)) } else { c.w(px(*width)).flex_none().overflow_hidden() };
         row = row.child(c);
     }
     row
@@ -376,7 +377,8 @@ fn cells_row(t: Theme, cells: &[Cell], zebra: bool) -> Div {
             .text_size(px(12.5))
             .text_color(rgb(c.color.unwrap_or(t.text)))
             .when(c.bold, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .when(!c.flex, |d| d.whitespace_nowrap())
+            .when(!c.flex, |d| d.whitespace_nowrap().overflow_hidden())
+            .pr(px(8.))
             .child(c.text.clone());
         el = if c.flex { el.flex_1().min_w(px(0.)) } else { el.w(px(c.width)).flex_none() };
         row = row.child(el);
@@ -423,6 +425,17 @@ pub fn code_block(t: Theme, text: &str) -> Div {
         .line_height(px(18.))
         .text_color(rgb(t.text))
         .child(text.to_string())
+}
+
+pub fn markdown_view(t: Theme, id: impl Into<ElementId>, text: impl Into<SharedString>) -> Div {
+    let text: SharedString = text.into();
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .text_size(px(12.))
+        .line_height(px(19.))
+        .text_color(rgb(t.text))
+        .child(TextView::markdown(id, text).selectable(true))
 }
 
 pub fn empty_state(t: Theme, msg: &str) -> Div {

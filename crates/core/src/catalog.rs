@@ -114,8 +114,14 @@ pub fn prompt_templates() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
-/// 本地 API / MCP 工具注册表。所有工具默认只读。
+/// 本地 API / MCP 工具注册表（默认 API 直连描述，兼容旧调用方）。所有工具默认只读。
 pub fn tool_registry() -> Vec<ToolInfo> {
+    tool_registry_for(&crate::llm::LlmConfig::default())
+}
+
+/// 按当前 LLM 模式生成带模式感知标签的工具注册表（供 REST /api/v1/tools 与 MCP tools/list 使用）。
+pub fn tool_registry_for(llm: &crate::llm::LlmConfig) -> Vec<ToolInfo> {
+    let brand = llm.short_label();
     let t = |name: &str, domain: &str, description: &str, params: &[&str]| ToolInfo {
         name: name.into(),
         domain: domain.into(),
@@ -152,8 +158,8 @@ pub fn tool_registry() -> Vec<ToolInfo> {
         t("signal", "signal", "19 路买卖点信号（可指定敏感度）", &["code", "sensitivity"]),
         t("dashboard", "signal", "决策仪表盘（情绪分/买卖计划/风险）", &["code"]),
         t("screen", "select", "真实全市场选股（12 个策略 + 9 因子 + 风险叠加）", &["strategy"]),
-        t("screen_ai", "select", "多因子选股 + DeepSeek AI 精选重排", &["strategy"]),
-        t("nl_screen", "select", "问财式自然语言选股（DeepSeek 解析条件）", &["query", "ai_rerank"]),
+        t("screen_ai", "select", &format!("多因子选股 + {brand} AI 精选重排"), &["strategy"]),
+        t("nl_screen", "select", &format!("问财式自然语言选股（{brand} 解析条件）"), &["query", "ai_rerank"]),
         t("strategies", "quant", "41 条内置策略目录", &[]),
         t("factors", "quant", "65 个因子目录", &[]),
         t("factor_lab", "quant", "单只股票 65 因子实算与全市场分位", &["code"]),
@@ -164,7 +170,7 @@ pub fn tool_registry() -> Vec<ToolInfo> {
         t("rl", "quant", "真实历史数据 RL 实验（REINFORCE）", &["episodes", "dataset"]),
         t("review", "review", "真实涨停池/情绪/天梯/板块/龙虎榜复盘", &[]),
         t("agents", "research", "7 分析师 + 多模型辩论 + 三方风控 + 工具轨迹/历史记忆", &["code", "use_llm"]),
-        t("research", "research", "六阶段深度研究（真实证据台账 + DeepSeek）", &["code", "use_llm"]),
+        t("research", "research", &format!("六阶段深度研究（真实证据台账 + {brand}）"), &["code", "use_llm"]),
         t("portfolio", "portfolio", "组合持仓与真实风险体检", &[]),
         t("portfolio_optimize", "portfolio", "约束最小方差组合优化（真实历史协方差/单票上限/换手惩罚）", &["mode", "max_weight", "turnover_penalty"]),
         t("journal", "review", "交易日志统计与明日验证列表", &[]),
@@ -174,12 +180,12 @@ pub fn tool_registry() -> Vec<ToolInfo> {
         t("kb_search", "research", "本地知识库检索（研究报告/公告片段，中文二元分词+IDF）", &["query", "limit"]),
         t("kb_answer", "research", "基于本地知识库的带引用问答（LLM 可选，失败回退抽取式）", &["query", "use_llm"]),
         t("kb_sync", "research", "同步个股公告与新闻到本地知识库（真实文本）", &["code"]),
-        t("ai_chat", "ai", "DeepSeek 投研问答（接地真实行情/F10/新闻）", &["message"]),
-        t("ai_nl_screen", "ai", "DeepSeek 问财选股", &["query", "ai_rerank"]),
+        t("ai_chat", "ai", &format!("{brand} 投研问答（接地真实行情/F10/新闻）"), &["message"]),
+        t("ai_nl_screen", "ai", &format!("{brand} 问财选股"), &["query", "ai_rerank"]),
         t("ai_stock_comment", "ai", "个股 AI 点评", &["code"]),
         t("ai_review_comment", "ai", "短线复盘 AI 点评", &[]),
         t("ai_portfolio_comment", "ai", "持仓 AI 诊断", &[]),
-        t("ai_test", "ai", "DeepSeek 连接测试", &[]),
+        t("ai_test", "ai", &format!("{brand} 连接测试（会发起一次真实请求）"), &[]),
     ]
 }
 
