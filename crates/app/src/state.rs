@@ -5,7 +5,7 @@ use gpui::prelude::*;
 use gpui::{
     div, fill, point, px, relative, rgb, size, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
-    LayoutId, Pixels, ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window,
+    LayoutId, Pixels, ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, WrappedLine,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -430,6 +430,14 @@ pub struct QuantState {
     pub wf_windows: usize,
 }
 
+/// 「多智能体」与「深度研究」通用的两层视图状态：功能主页 vs 报告详情页。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SubPageView {
+    #[default]
+    Home,
+    Report,
+}
+
 pub struct AgentsState {
     pub symbol: String,
     pub analysis: Option<AgentAnalysis>,
@@ -440,11 +448,17 @@ pub struct AgentsState {
     pub use_llm: bool,
     pub elapsed_ms: Option<u64>,
     pub started_at: Option<std::time::Instant>,
+    /// 旧模式分析任务的代次；切换 DSH 独立助手或重新发起任务后旧回调不得覆盖新状态。
+    pub generation: u64,
+    /// 当前页面视图：默认停留 `Home` 功能主页，防止历史报告占满页面回不去。
+    pub view: SubPageView,
+    /// 当前打开详情页的分析师索引（`None` 显示结论总览）。
+    pub selected_analyst: Option<usize>,
 }
 
 impl Default for AgentsState {
     fn default() -> Self {
-        Self { symbol: "600519".into(), analysis: None, perf: None, history: Vec::new(), running: false, error: None, use_llm: true, elapsed_ms: None, started_at: None }
+        Self { symbol: "600519".into(), analysis: None, perf: None, history: Vec::new(), running: false, error: None, use_llm: true, elapsed_ms: None, started_at: None, generation: 0, view: SubPageView::Home, selected_analyst: None }
     }
 }
 
@@ -455,6 +469,8 @@ pub struct ResearchState {
     pub running: bool,
     pub error: Option<String>,
     pub use_llm: bool,
+    /// 当前页面视图：默认停留 `Home` 功能主页，避免被历史报告锁死。
+    pub view: SubPageView,
     pub kb_hits: Vec<KbChunk>,
     pub kb_answer: Option<RagAnswer>,
     pub kb_running: bool,
@@ -464,7 +480,7 @@ pub struct ResearchState {
 
 impl Default for ResearchState {
     fn default() -> Self {
-        Self { symbol: "600519".into(), report: None, history: Vec::new(), running: false, error: None, use_llm: true, kb_hits: Vec::new(), kb_answer: None, kb_running: false, kb_syncing: false, kb_error: None }
+        Self { symbol: "600519".into(), report: None, history: Vec::new(), running: false, error: None, use_llm: true, view: SubPageView::Home, kb_hits: Vec::new(), kb_answer: None, kb_running: false, kb_syncing: false, kb_error: None }
     }
 }
 
@@ -604,6 +620,13 @@ pub struct SettingsState {
     pub dsh_probe_error: Option<String>,
     pub dsh_notice: Option<String>,
     pub dsh_discover_seq: u64,
+    /// 独立 AI 助手专用 DSH 模型配置草稿（保存写入 `settings.dsh_agent_model`，不影响旧 `llm.dsh` 与旧草稿）。
+    pub agent_dsh_draft: vernier_core::llm::DshConfig,
+    pub agent_dsh_discovering: bool,
+    pub agent_dsh_probe_status: DshProbeStatus,
+    pub agent_dsh_probe_error: Option<String>,
+    pub agent_dsh_notice: Option<String>,
+    pub agent_dsh_discover_seq: u64,
     pub dsh_test_seq: u64,
     pub checking_sources: bool,
     pub source_message: Option<String>,
@@ -631,10 +654,17 @@ pub enum InputEvent {
 }
 
 /// 轻量文本输入框实体（支持光标移动、选区全选、删除、粘贴、中文输入与回车提交）。
+/// 默认单行；调用 [`TextInput::multiline`] 后切换为多行编辑器（自动换行、内部滚动、鼠标定位光标）。
 pub struct TextInput {
     pub value: String,
     pub placeholder: SharedString,
     pub password: bool,
+    multiline_enabled: bool,
+    multiline_rows: usize,
+    mono_font: bool,
+    scroll_y: f32,
+    reveal_cursor: bool,
+    multi_layout: Option<MultilineLayout>,
     focus_handle: FocusHandle,
     id: u64,
     cursor: usize,
@@ -644,6 +674,182 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     /// 搜索框回车后把焦点交还给根节点，保证 1–9/0/-/= 全局快捷键可用。
     pub restore_focus: Option<FocusHandle>,
+}
+
+const MULTILINE_DEFAULT_ROWS: usize = 4;
+
+/// 单行保留原有行为：去掉所有控制字符（含换行）。
+/// 多行保留/规范化换行（CRLF/CR → LF），Tab 转四个空格，其余控制字符丢弃。
+fn normalize_insert_text(text: &str, multiline: bool) -> String {
+    if !multiline {
+        return text.chars().filter(|c| !c.is_control()).collect();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn display_text(value: &str, password: bool) -> String {
+    if !password {
+        return value.to_string();
+    }
+    value.chars().map(|c| if c == '\n' { '\n' } else { '•' }).collect()
+}
+
+/// value 字节偏移 → 显示文本字节偏移（仅密码掩码时会不同）。
+fn value_to_display_index(value: &str, password: bool, value_idx: usize) -> usize {
+    let mut value_idx = value_idx.min(value.len());
+    while value_idx > 0 && !value.is_char_boundary(value_idx) {
+        value_idx -= 1;
+    }
+    if !password {
+        return value_idx;
+    }
+    let mut display_idx = 0usize;
+    for (idx, ch) in value.char_indices() {
+        if idx >= value_idx {
+            break;
+        }
+        display_idx += if ch == '\n' { 1 } else { '•'.len_utf8() };
+    }
+    display_idx
+}
+
+/// 显示文本字节偏移 → value 字节偏移（仅密码掩码时会不同）。
+fn display_to_value_index(value: &str, password: bool, display_idx: usize) -> usize {
+    if !password {
+        return display_idx.min(value.len());
+    }
+    let mut display_pos = 0usize;
+    for (idx, ch) in value.char_indices() {
+        if display_pos >= display_idx {
+            return idx;
+        }
+        display_pos += if ch == '\n' { 1 } else { '•'.len_utf8() };
+    }
+    value.len()
+}
+
+fn clamp_char_boundary(value: &str, mut idx: usize) -> usize {
+    idx = idx.min(value.len());
+    while idx > 0 && !value.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// 当前光标所在逻辑行的字节范围（不含换行符本身）。
+fn logical_line_bounds(value: &str, cursor: usize) -> (usize, usize) {
+    let cursor = clamp_char_boundary(value, cursor);
+    let start = value[..cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = value[cursor..].find('\n').map(|i| cursor + i).unwrap_or(value.len());
+    (start, end)
+}
+
+/// 多行布局几何：每个逻辑行对应一个 `WrappedLine`（可能因软换行占多行）。
+struct MultilineLineGeom {
+    /// 逻辑行在显示文本中的起始字节偏移（不含上一行换行符）。
+    start: usize,
+    /// 逻辑行结束字节偏移（换行符之前）。
+    end: usize,
+    /// 在整体视觉行中的起始行号。
+    first_row: usize,
+    /// 该逻辑行经软换行后的视觉行数。
+    rows: usize,
+    line: WrappedLine,
+}
+
+struct MultilineLayout {
+    lines: Vec<MultilineLineGeom>,
+    total_rows: usize,
+    line_height: Pixels,
+    bounds: Bounds<Pixels>,
+}
+
+impl MultilineLayout {
+    fn locate_display_index(&self, display_idx: usize) -> Option<(usize, usize)> {
+        let mut last = None;
+        for (ix, line) in self.lines.iter().enumerate() {
+            if display_idx >= line.start && display_idx <= line.end {
+                return Some((ix, display_idx - line.start));
+            }
+            last = Some((ix, line.end.saturating_sub(line.start)));
+        }
+        last
+    }
+
+    /// 光标在内容坐标系中的位置（相对视口左上角、未叠加滚动偏移）。
+    fn cursor_content_pos(&self, display_idx: usize) -> Option<(Pixels, Pixels)> {
+        let (line_ix, local_idx) = self.locate_display_index(display_idx)?;
+        let line = self.lines.get(line_ix)?;
+        let local_idx = local_idx.min(line.end.saturating_sub(line.start));
+        let pos = line.line.position_for_index(local_idx, self.line_height)?;
+        let y = self.line_height * line.first_row as f32 + pos.y;
+        Some((pos.x, y))
+    }
+
+    /// 内容坐标 → 显示文本字节偏移。
+    fn index_for_point(&self, x: Pixels, y: Pixels) -> Option<usize> {
+        if self.lines.is_empty() || self.total_rows == 0 {
+            return None;
+        }
+        let lh = f32::from(self.line_height).max(1.0);
+        let y_f = f32::from(y);
+        if y_f < 0.0 {
+            return Some(0);
+        }
+        let row = (y_f / lh).floor() as usize;
+        if row >= self.total_rows {
+            return Some(self.lines.last().map(|l| l.end).unwrap_or(0));
+        }
+        let line = self.lines.iter().find(|l| row >= l.first_row && row < l.first_row + l.rows)?;
+        let local_row = row - line.first_row;
+        let local_y = px((local_row as f32 + 0.5) * lh);
+        let local_idx = line
+            .line
+            .closest_index_for_position(point(x, local_y), self.line_height)
+            .unwrap_or_else(|idx| idx);
+        let line_len = line.end.saturating_sub(line.start);
+        Some(line.start + local_idx.min(line_len))
+    }
+
+    /// 在指定视觉行的水平位置 x 处定位显示文本字节偏移（用于上下方向键）。
+    fn index_for_row_x(&self, row: usize, x: Pixels) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        let row = row.min(self.total_rows.saturating_sub(1));
+        let Some(line) = self.lines.iter().find(|l| row >= l.first_row && row < l.first_row + l.rows) else {
+            return self.lines.last().map(|l| l.end).unwrap_or(0);
+        };
+        let local_row = row - line.first_row;
+        let local_y = px((local_row as f32 + 0.5) * f32::from(self.line_height).max(1.0));
+        let local_idx = line
+            .line
+            .closest_index_for_position(point(x, local_y), self.line_height)
+            .unwrap_or_else(|idx| idx);
+        let line_len = line.end.saturating_sub(line.start);
+        line.start + local_idx.min(line_len)
+    }
+
+    fn max_scroll(&self) -> f32 {
+        let content = f32::from(self.line_height) * self.total_rows as f32;
+        (content - f32::from(self.bounds.size.height)).max(0.0)
+    }
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -658,6 +864,12 @@ impl TextInput {
             value,
             placeholder: placeholder.into(),
             password,
+            multiline_enabled: false,
+            multiline_rows: MULTILINE_DEFAULT_ROWS,
+            mono_font: false,
+            scroll_y: 0.0,
+            reveal_cursor: false,
+            multi_layout: None,
             focus_handle: cx.focus_handle(),
             id: INPUT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             cursor,
@@ -673,11 +885,45 @@ impl TextInput {
         self.value.trim().to_string()
     }
 
+    /// 打开真正的多行编辑：Enter 换行（Ctrl/Cmd+Enter 提交）、支持中文 IME、
+    /// 粘贴保留换行、自动软换行、滚轮/光标跟随滚动与鼠标点击定位光标。
+    /// 未调用时保持原有单行行为。默认可视 4 行，超出后内部滚动。
+    pub fn multiline(&mut self, cx: &mut Context<Self>) {
+        self.multiline_enabled = true;
+        self.scroll_y = 0.0;
+        self.reveal_cursor = true;
+        cx.notify();
+    }
+
+    /// 调整多行编辑器的可视行数（不影响默认 4 行行为）。
+    pub fn set_multiline_rows(&mut self, rows: usize, cx: &mut Context<Self>) {
+        self.multiline_rows = rows.max(1);
+        cx.notify();
+    }
+
+    /// 切换等宽字体（适用于 Markdown 原文编辑器）。
+    pub fn set_mono(&mut self, mono: bool, cx: &mut Context<Self>) {
+        self.mono_font = mono;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn is_multiline(&self) -> bool {
+        self.multiline_enabled
+    }
+
+    fn touch_cursor(&mut self) {
+        if self.multiline_enabled {
+            self.reveal_cursor = true;
+        }
+    }
+
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.value = text.into();
         self.cursor = self.value.len();
         self.select_all = false;
         self.marked_range = None;
+        self.touch_cursor();
         cx.notify();
     }
 
@@ -685,6 +931,7 @@ impl TextInput {
         window.focus(&self.focus_handle, cx);
         self.cursor = self.value.len();
         self.select_all = false;
+        self.touch_cursor();
         cx.notify();
     }
 
@@ -740,7 +987,11 @@ impl TextInput {
     }
 
     fn insert_clipboard_text(&mut self, text: &str) {
-        let clean: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+        let clean: String = if self.multiline_enabled {
+            normalize_insert_text(text, true)
+        } else {
+            text.trim().chars().filter(|c| !c.is_control()).collect()
+        };
         if clean.is_empty() {
             return;
         }
@@ -749,6 +1000,7 @@ impl TextInput {
         self.value.insert_str(pos, &clean);
         self.cursor = pos + clean.len();
         self.marked_range = None;
+        self.touch_cursor();
     }
 
     fn on_backspace(&mut self, _: &vernier_input::InputBackspace, _: &mut Window, cx: &mut Context<Self>) {
@@ -761,6 +1013,7 @@ impl TextInput {
             }
         }
         self.marked_range = None;
+        self.touch_cursor();
         cx.notify();
         cx.emit(InputEvent::Changed);
     }
@@ -775,6 +1028,7 @@ impl TextInput {
             }
         }
         self.marked_range = None;
+        self.touch_cursor();
         cx.notify();
         cx.emit(InputEvent::Changed);
     }
@@ -782,30 +1036,45 @@ impl TextInput {
     fn on_left(&mut self, _: &vernier_input::InputLeft, _: &mut Window, cx: &mut Context<Self>) {
         self.cursor = self.prev_boundary(self.cursor_pos());
         self.select_all = false;
+        self.touch_cursor();
         cx.notify();
     }
 
     fn on_right(&mut self, _: &vernier_input::InputRight, _: &mut Window, cx: &mut Context<Self>) {
         self.cursor = self.next_boundary(self.cursor_pos());
         self.select_all = false;
+        self.touch_cursor();
         cx.notify();
     }
 
     fn on_home(&mut self, _: &vernier_input::InputHome, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor = 0;
+        if self.multiline_enabled {
+            let (start, _) = logical_line_bounds(&self.value, self.cursor_pos());
+            self.cursor = start;
+        } else {
+            self.cursor = 0;
+        }
         self.select_all = false;
+        self.touch_cursor();
         cx.notify();
     }
 
     fn on_end(&mut self, _: &vernier_input::InputEnd, _: &mut Window, cx: &mut Context<Self>) {
-        self.cursor = self.value.len();
+        if self.multiline_enabled {
+            let (_, end) = logical_line_bounds(&self.value, self.cursor_pos());
+            self.cursor = end;
+        } else {
+            self.cursor = self.value.len();
+        }
         self.select_all = false;
+        self.touch_cursor();
         cx.notify();
     }
 
     fn on_select_all(&mut self, _: &vernier_input::InputSelectAll, _: &mut Window, cx: &mut Context<Self>) {
         self.select_all = !self.value.is_empty();
         self.cursor = self.value.len();
+        self.touch_cursor();
         cx.notify();
     }
 
@@ -830,17 +1099,167 @@ impl TextInput {
             self.cursor = 0;
             self.select_all = false;
             self.marked_range = None;
+            self.touch_cursor();
             cx.notify();
             cx.emit(InputEvent::Changed);
         }
     }
 
-    fn on_submit(&mut self, _: &vernier_input::InputSubmit, window: &mut Window, cx: &mut Context<Self>) {
+    fn emit_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submit);
         if let Some(handle) = self.restore_focus.clone() {
             handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn insert_newline(&mut self, cx: &mut Context<Self>) {
+        self.delete_selection_if_any();
+        let pos = self.cursor_pos();
+        self.value.insert(pos, '\n');
+        self.cursor = pos + 1;
+        self.select_all = false;
+        self.marked_range = None;
+        self.touch_cursor();
+        cx.notify();
+        cx.emit(InputEvent::Changed);
+    }
+
+    fn on_submit(&mut self, _: &vernier_input::InputSubmit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline_enabled {
+            if window.modifiers().secondary(cx) {
+                self.emit_submit(window, cx);
+            } else {
+                self.insert_newline(cx);
+            }
+            return;
+        }
+        self.emit_submit(window, cx);
+    }
+
+    /// 多行模式上下移动光标（delta_rows 为负向上）。返回是否移动。
+    fn move_cursor_vertical(&mut self, delta_rows: i32) -> bool {
+        if !self.multiline_enabled {
+            return false;
+        }
+        let Some(layout) = self.multi_layout.as_ref() else {
+            return false;
+        };
+        let display_cursor = value_to_display_index(&self.value, self.password, self.cursor_pos());
+        let Some((x, y)) = layout.cursor_content_pos(display_cursor) else {
+            return false;
+        };
+        let lh = f32::from(layout.line_height).max(1.0);
+        let current_row = (f32::from(y) / lh).floor() as i32;
+        let max_row = layout.total_rows.saturating_sub(1) as i32;
+        let target_row = (current_row + delta_rows).clamp(0, max_row);
+        if target_row == current_row {
+            return false;
+        }
+        let display_idx = layout.index_for_row_x(target_row as usize, x);
+        let value_idx = display_to_value_index(&self.value, self.password, display_idx);
+        let value_idx = clamp_char_boundary(&self.value, value_idx);
+        if value_idx == self.cursor_pos() {
+            return false;
+        }
+        self.cursor = value_idx;
+        self.select_all = false;
+        self.marked_range = None;
+        self.reveal_cursor = true;
+        true
+    }
+
+    fn on_input_click(&mut self, ev: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        if self.multiline_enabled {
+            let display_idx = match ev {
+                gpui::ClickEvent::Mouse(mouse) => {
+                    let position = mouse.down.position;
+                    self.multi_layout.as_ref().and_then(|layout| {
+                        let x = position.x - layout.bounds.left();
+                        let y = position.y - layout.bounds.top() - px(self.scroll_y);
+                        layout.index_for_point(x, y)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(display_idx) = display_idx {
+                let value_idx = display_to_value_index(&self.value, self.password, display_idx);
+                self.cursor = clamp_char_boundary(&self.value, value_idx);
+                self.marked_range = None;
+            }
+            self.select_all = false;
+            self.reveal_cursor = true;
+        } else {
+            self.cursor = self.value.len();
+            self.select_all = false;
+        }
+        cx.notify();
+    }
+
+    fn on_scroll(&mut self, ev: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline_enabled {
+            return;
+        }
+        let line_height = self
+            .multi_layout
+            .as_ref()
+            .map(|l| l.line_height)
+            .unwrap_or_else(|| window.line_height());
+        let delta = ev.delta.pixel_delta(line_height);
+        let max_scroll = self.multi_layout.as_ref().map(|l| l.max_scroll()).unwrap_or(0.0);
+        let next = (self.scroll_y + f32::from(delta.y)).clamp(-max_scroll, 0.0);
+        if (next - self.scroll_y).abs() > f32::EPSILON {
+            self.scroll_y = next;
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.multiline_enabled {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "up" => {
+                if self.move_cursor_vertical(-1) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "down" => {
+                if self.move_cursor_vertical(1) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "pageup" | "pagedown" => {
+                let rows = self
+                    .multi_layout
+                    .as_ref()
+                    .map(|l| {
+                        let lh = f32::from(l.line_height).max(1.0);
+                        (f32::from(l.bounds.size.height) / lh).round().max(1.0) as i32
+                    })
+                    .unwrap_or(MULTILINE_DEFAULT_ROWS as i32)
+                    .max(1)
+                    - 1;
+                let delta = if ev.keystroke.key == "pageup" { -rows.max(1) } else { rows.max(1) };
+                if self.move_cursor_vertical(delta) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            "enter" => {
+                // 带修饰键的 Enter 不走 keymap 绑定：Ctrl/Cmd+Enter 提交，其余组合（如 Shift+Enter）换行。
+                if ev.keystroke.modifiers.secondary(cx) {
+                    self.emit_submit(window, cx);
+                } else {
+                    self.insert_newline(cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
     }
 
     fn cursor_pos(&self) -> usize {
@@ -903,13 +1322,12 @@ impl EntityInputHandler for TextInput {
                 c..c
             }
         };
-        let clean: String = new_text.chars().filter(|c| !c.is_control()).collect();
-        let mut end = range.start.min(self.value.len());
+        let clean: String = normalize_insert_text(new_text, self.multiline_enabled);
         let mut start = range.start.min(self.value.len());
         while start > 0 && !self.value.is_char_boundary(start) {
             start -= 1;
         }
-        end = self.value.len().max(start).min(range.end.max(start));
+        let mut end = self.value.len().max(start).min(range.end.max(start));
         while end < self.value.len() && !self.value.is_char_boundary(end) {
             end += 1;
         }
@@ -920,6 +1338,7 @@ impl EntityInputHandler for TextInput {
         self.cursor = start + clean.len();
         self.select_all = false;
         self.marked_range = None;
+        self.touch_cursor();
         cx.notify();
         cx.emit(InputEvent::Changed);
     }
@@ -949,38 +1368,218 @@ impl EntityInputHandler for TextInput {
         while end < self.value.len() && !self.value.is_char_boundary(end) {
             end += 1;
         }
-        let clean: String = new_text.chars().filter(|c| !c.is_control()).collect();
+        let clean: String = normalize_insert_text(new_text, self.multiline_enabled);
         self.value.replace_range(start..end, &clean);
         self.cursor = start + clean.len();
         self.select_all = false;
         self.marked_range = if clean.is_empty() { None } else { Some(start..self.cursor) };
+        self.touch_cursor();
         cx.notify();
         cx.emit(InputEvent::Changed);
     }
 
-    fn bounds_for_range(&mut self, _range_utf16: Range<usize>, _element_bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+    fn bounds_for_range(&mut self, range_utf16: Range<usize>, _element_bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        if let Some(layout) = &self.multi_layout {
+            let value_start = self.utf16_to_byte(range_utf16.start);
+            let display_start = value_to_display_index(&self.value, self.password, value_start);
+            let (x, y) = layout.cursor_content_pos(display_start).unwrap_or((Pixels::ZERO, Pixels::ZERO));
+            let origin = point(
+                layout.bounds.left() + x,
+                layout.bounds.top() + px(self.scroll_y) + y,
+            );
+            return Some(Bounds::new(origin, size(px(2.), layout.line_height)));
+        }
         self.last_bounds
     }
 
-    fn character_index_for_point(&mut self, _point: gpui::Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        None
+    fn character_index_for_point(&mut self, point: gpui::Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        let layout = self.multi_layout.as_ref()?;
+        let x = point.x - layout.bounds.left();
+        let y = point.y - layout.bounds.top() - px(self.scroll_y);
+        let display_idx = layout.index_for_point(x, y)?;
+        let value_idx = display_to_value_index(&self.value, self.password, display_idx);
+        Some(self.byte_to_utf16(value_idx))
     }
 }
 
-struct TextPrepaint {
+struct SinglePrepaint {
     line: ShapedLine,
     cursor: Option<gpui::PaintQuad>,
     selection: Option<gpui::PaintQuad>,
 }
 
+struct MultiPrepaint {
+    cursor: Option<gpui::PaintQuad>,
+    selection: Option<gpui::PaintQuad>,
+    scrollbar: Option<gpui::PaintQuad>,
+    scroll: f32,
+}
+
+enum TextPrepaintState {
+    Single(SinglePrepaint),
+    Multi(MultiPrepaint),
+}
+
 struct TextElement {
     input: Entity<TextInput>,
     theme: crate::theme::Theme,
+    multiline: bool,
+    visible_rows: usize,
+    mono: bool,
+}
+
+impl TextElement {
+    fn prepaint_multiline(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> MultiPrepaint {
+        let (value, placeholder, password, cursor, select_all, scroll_y, reveal, focused) = {
+            let input = self.input.read(cx);
+            (
+                input.value.clone(),
+                input.placeholder.clone(),
+                input.password,
+                input.cursor_pos(),
+                input.select_all,
+                input.scroll_y,
+                input.reveal_cursor,
+                input.focus_handle.is_focused(window),
+            )
+        };
+        let placeholder_shown = value.is_empty();
+        let displayed: SharedString = if placeholder_shown {
+            placeholder.clone()
+        } else {
+            display_text(&value, password).into()
+        };
+        let line_height = window.line_height();
+        let lh_f = f32::from(line_height).max(1.0);
+        let style = window.text_style();
+        let color = if placeholder_shown { rgb(self.theme.muted) } else { rgb(self.theme.text) };
+        let run = TextRun {
+            len: displayed.len(),
+            font: if self.mono { gpui::font("JetBrains Mono") } else { style.font() },
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let wrap_width = if bounds.size.width > px(1.) { bounds.size.width } else { px(1.) };
+        let shaped = window
+            .text_system()
+            .shape_text(displayed.clone(), font_size, &[run], Some(wrap_width), None)
+            .unwrap_or_default();
+
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        let mut first_row = 0usize;
+        for (part, wrapped) in displayed.split('\n').zip(shaped.into_iter()) {
+            let end = start + part.len();
+            let rows = wrapped.wrap_boundaries().len() + 1;
+            lines.push(MultilineLineGeom { start, end, first_row, rows, line: wrapped });
+            first_row += rows;
+            start = end + 1;
+        }
+        let total_rows = first_row.max(1);
+        let layout = MultilineLayout {
+            lines,
+            total_rows,
+            line_height,
+            bounds,
+        };
+
+        let display_cursor = if placeholder_shown {
+            0
+        } else {
+            value_to_display_index(&value, password, cursor)
+        };
+        let (cur_x, cur_y) = layout
+            .cursor_content_pos(display_cursor)
+            .unwrap_or((Pixels::ZERO, Pixels::ZERO));
+
+        let viewport_h = f32::from(bounds.size.height).max(lh_f);
+        let content_h = lh_f * total_rows as f32;
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let mut scroll = scroll_y.clamp(-max_scroll, 0.0);
+        let cur_top = f32::from(cur_y);
+        let cur_bottom = cur_top + lh_f;
+        if reveal {
+            let view_top = -scroll;
+            let view_bottom = view_top + viewport_h;
+            if cur_top < view_top {
+                scroll = -cur_top;
+            } else if cur_bottom > view_bottom {
+                scroll = -(cur_bottom - viewport_h);
+            }
+            scroll = scroll.clamp(-max_scroll, 0.0);
+        }
+
+        let cursor_visible = cur_top + scroll + lh_f > 0.0 && cur_top + scroll < viewport_h;
+        let cursor = if focused && cursor_visible {
+            let x_rel = f32::from(cur_x).clamp(0.0, (f32::from(bounds.size.width) - 1.5).max(0.0));
+            let y_rel = cur_top + scroll + 1.0;
+            let h = (lh_f - 2.0).max(1.0);
+            Some(fill(
+                Bounds::new(
+                    point(bounds.left() + px(x_rel), bounds.top() + px(y_rel)),
+                    size(px(1.5), px(h)),
+                ),
+                rgb(self.theme.accent),
+            ))
+        } else {
+            None
+        };
+
+        let selection = if focused && select_all && !placeholder_shown {
+            let top = scroll.max(0.0);
+            let bottom = (scroll + content_h).min(viewport_h);
+            if bottom > top {
+                Some(fill(
+                    Bounds::new(
+                        point(bounds.left(), bounds.top() + px(top)),
+                        size(bounds.size.width, px(bottom - top)),
+                    ),
+                    rgb(self.theme.accent_soft),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let scrollbar = if max_scroll > 0.0 {
+            let track_h = viewport_h;
+            let thumb_h = (track_h * (viewport_h / content_h)).max(12.0).min(track_h);
+            let progress = if max_scroll > 0.0 { (-scroll / max_scroll).clamp(0.0, 1.0) } else { 0.0 };
+            let top = (track_h - thumb_h) * progress;
+            Some(fill(
+                Bounds::new(
+                    point(bounds.right() - px(4.), bounds.top() + px(top)),
+                    size(px(3.), px(thumb_h)),
+                ),
+                rgb(self.theme.border),
+            ))
+        } else {
+            None
+        };
+
+        self.input.update(cx, |input, _| {
+            input.scroll_y = scroll;
+            input.reveal_cursor = false;
+            input.last_bounds = Some(bounds);
+            input.multi_layout = Some(layout);
+        });
+        MultiPrepaint {
+            cursor,
+            selection,
+            scrollbar,
+            scroll,
+        }
+    }
 }
 
 impl Element for TextElement {
     type RequestLayoutState = ();
-    type PrepaintState = TextPrepaint;
+    type PrepaintState = TextPrepaintState;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -999,7 +1598,13 @@ impl Element for TextElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
+        let line_height = window.line_height();
+        let height = if self.multiline {
+            line_height * self.visible_rows.max(1) as f32
+        } else {
+            line_height
+        };
+        style.size.height = height.into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1012,6 +1617,9 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        if self.multiline {
+            return TextPrepaintState::Multi(self.prepaint_multiline(bounds, window, cx));
+        }
         let input = self.input.read(cx);
         let display: SharedString = if input.password {
             "•".repeat(input.value.chars().count()).into()
@@ -1061,7 +1669,7 @@ impl Element for TextElement {
         } else {
             None
         };
-        TextPrepaint { line, cursor, selection }
+        TextPrepaintState::Single(SinglePrepaint { line, cursor, selection })
     }
 
     fn paint(
@@ -1076,20 +1684,58 @@ impl Element for TextElement {
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
-        if let Some(sel) = prepaint.selection.take() {
-            window.paint_quad(sel);
-        }
-        let line = std::mem::replace(&mut prepaint.line, window.text_system().shape_line("".into(), px(12.), &[], None));
-        let _ = line.paint(bounds.origin, window.line_height(), gpui::TextAlign::Left, None, window, cx);
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        match prepaint {
+            TextPrepaintState::Single(prepaint) => {
+                if let Some(sel) = prepaint.selection.take() {
+                    window.paint_quad(sel);
+                }
+                let line = std::mem::replace(&mut prepaint.line, window.text_system().shape_line("".into(), px(12.), &[], None));
+                let _ = line.paint(bounds.origin, window.line_height(), gpui::TextAlign::Left, None, window, cx);
+                if focus_handle.is_focused(window) {
+                    if let Some(cursor) = prepaint.cursor.take() {
+                        window.paint_quad(cursor);
+                    }
+                }
+                self.input.update(cx, |input, _cx| {
+                    input.last_layout = Some(line);
+                    input.last_bounds = Some(bounds);
+                });
+            }
+            TextPrepaintState::Multi(prepaint) => {
+                if let Some(sel) = prepaint.selection.take() {
+                    window.paint_quad(sel);
+                }
+                let layout = self.input.update(cx, |input, _cx| input.multi_layout.take());
+                if let Some(layout) = &layout {
+                    let origin_x = layout.bounds.left();
+                    let top_y = layout.bounds.top() + px(prepaint.scroll);
+                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                        for geom in &layout.lines {
+                            let origin = point(origin_x, top_y + layout.line_height * geom.first_row as f32);
+                            let _ = geom.line.paint(
+                                origin,
+                                layout.line_height,
+                                gpui::TextAlign::Left,
+                                Some(layout.bounds),
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }
+                self.input.update(cx, |input, _cx| {
+                    input.multi_layout = layout;
+                });
+                if focus_handle.is_focused(window) {
+                    if let Some(cursor) = prepaint.cursor.take() {
+                        window.paint_quad(cursor);
+                    }
+                }
+                if let Some(scrollbar) = prepaint.scrollbar.take() {
+                    window.paint_quad(scrollbar);
+                }
             }
         }
-        self.input.update(cx, |input, _cx| {
-            input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
-        });
     }
 }
 
@@ -1097,7 +1743,7 @@ impl gpui::Render for TextInput {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let theme = cx.try_global::<crate::theme::ThemeGlobal>().map(|g| g.0).unwrap_or_else(crate::theme::Theme::dark);
         let focused = self.focus_handle.is_focused(_window);
-        div()
+        let mut root = div()
             .id(SharedString::from(format!("ti-{}", self.id)))
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
@@ -1112,12 +1758,7 @@ impl gpui::Render for TextInput {
             .text_size(px(12.))
             .text_color(rgb(theme.text))
             .overflow_hidden()
-            .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                window.focus(&this.focus_handle, cx);
-                this.cursor = this.value.len();
-                this.select_all = false;
-                cx.notify();
-            }))
+            .on_click(cx.listener(Self::on_input_click))
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_left))
@@ -1128,8 +1769,19 @@ impl gpui::Render for TextInput {
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
-            .on_action(cx.listener(Self::on_submit))
-            .child(TextElement { input: cx.entity(), theme })
+            .on_action(cx.listener(Self::on_submit));
+        if self.multiline_enabled {
+            root = root
+                .on_scroll(cx.listener(Self::on_scroll))
+                .on_key_down(cx.listener(Self::on_key_down));
+        }
+        root.child(TextElement {
+            input: cx.entity(),
+            theme,
+            multiline: self.multiline_enabled,
+            visible_rows: self.multiline_rows.max(1),
+            mono: self.mono_font,
+        })
     }
 }
 
@@ -1155,6 +1807,7 @@ pub struct VernierApp {
     pub portfolio: PortfolioState,
     pub news: NewsState,
     pub ai: AiState,
+    pub dsh: crate::dsh_ui::DshUiState,
     pub settings_state: SettingsState,
     pub tick_seconds: i64,
     pub source_statuses: Vec<SourceStatus>,
@@ -1179,6 +1832,8 @@ pub struct VernierApp {
     pub llm_proxy_input: Entity<TextInput>,
     pub llm_dsh_exec_input: Entity<TextInput>,
     pub dsh_models_scroll: gpui::ScrollHandle,
+    pub agent_dsh_exec_input: Entity<TextInput>,
+    pub agent_dsh_models_scroll: gpui::ScrollHandle,
     pub proxy_input: Entity<TextInput>,
     pub webhook_url_input: Entity<TextInput>,
     pub refresh_input: Entity<TextInput>,
@@ -1210,4 +1865,69 @@ pub fn make_input(cx: &mut Context<VernierApp>, placeholder: &str, initial: &str
     let placeholder = placeholder.to_string();
     let initial = initial.to_string();
     cx.new(move |cx| TextInput::new(placeholder, initial, password, cx))
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn single_line_insert_keeps_old_stripping_behavior() {
+        assert_eq!(normalize_insert_text("第一行\n第二行\t尾", false), "第一行第二行尾");
+    }
+
+    #[test]
+    fn multiline_insert_preserves_and_normalizes_newlines() {
+        assert_eq!(normalize_insert_text("第一行\r\n第二行\r第三行\n", true), "第一行\n第二行\n第三行\n");
+        assert_eq!(normalize_insert_text("a\tb\u{0007}c", true), "a    bc");
+        assert_eq!(
+            normalize_insert_text("prompt\n\n  indented\nlast line", true),
+            "prompt\n\n  indented\nlast line"
+        );
+    }
+
+    #[test]
+    fn multiline_line_bounds_for_home_end() {
+        let text = "第一行\n\n第三行 abc";
+        let first_line_end = "第一行".len();
+        assert_eq!(logical_line_bounds(text, 0), (0, first_line_end));
+        assert_eq!(logical_line_bounds(text, first_line_end), (0, first_line_end));
+        // 光标位于换行符后：空行
+        assert_eq!(logical_line_bounds(text, first_line_end + 1), (first_line_end + 1, first_line_end + 1));
+        let third_start = first_line_end + 2;
+        assert_eq!(logical_line_bounds(text, text.len()), (third_start, text.len()));
+    }
+
+    #[test]
+    fn password_display_index_roundtrip() {
+        let value = "密钥\nabc";
+        let display_cursor = value_to_display_index(value, true, value.len());
+        assert_eq!(display_cursor, display_text(value, true).len());
+        assert_eq!(display_text(value, true), "••\n•••");
+        assert_eq!(display_to_value_index(value, true, display_cursor), value.len());
+        let after_first_line = value_to_display_index(value, true, "密钥".len());
+        assert_eq!(display_to_value_index(value, true, after_first_line), "密钥".len());
+        assert_eq!(value_to_display_index("abc", false, 2), 2);
+        assert_eq!(display_to_value_index("abc", false, 99), 3);
+    }
+
+    #[test]
+    fn password_display_keeps_newlines_and_roundtrips_cjk() {
+        assert_eq!(display_text("密钥\nab", true), "••\n••");
+        let value = "密钥\nab";
+        let display_len = display_text(value, true).len();
+        assert_eq!(value_to_display_index(value, true, value.len()), display_len);
+        let end = value_to_display_index(value, true, value.len());
+        assert_eq!(display_to_value_index(value, true, end), value.len());
+        let after_newline = value_to_display_index(value, true, "密钥\n".len());
+        assert_eq!(display_to_value_index(value, true, after_newline), "密钥\n".len());
+    }
+
+    #[test]
+    fn multiline_paste_multiple_blank_lines_and_trailing_newline() {
+        assert_eq!(
+            normalize_insert_text("第一行\r\n\r\n第三行\r", true),
+            "第一行\n\n第三行\n"
+        );
+    }
 }

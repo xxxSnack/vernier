@@ -15,7 +15,63 @@ use crate::util::{now_ts, Lcg};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// 串行化进程内 DSH 归档的“严格读取两文件 -> 准备临时文件 -> 提交”事务。
+static DSH_ARCHIVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FAIL_RENAME_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn take_test_fail_rename(index: usize) -> bool {
+    TEST_FAIL_RENAME_AT.with(|cell| {
+        if cell.get() == Some(index) {
+            cell.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn fail_rename_at_for_test(index: usize) {
+    TEST_FAIL_RENAME_AT.with(|cell| cell.set(Some(index)));
+}
+
+fn write_temp_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn restore_snapshot(path: &Path, original: Option<&[u8]>) -> Result<(), String> {
+    match original {
+        Some(bytes) => {
+            let rollback_tmp = path.with_extension("json.rollback.tmp");
+            let atomic = write_temp_file(&rollback_tmp, bytes).and_then(|_| fs::rename(&rollback_tmp, path));
+            match atomic {
+                Ok(()) => Ok(()),
+                Err(atomic_err) => {
+                    let _ = fs::remove_file(&rollback_tmp);
+                    fs::write(path, bytes).map_err(|direct_err| {
+                        format!("原子恢复失败：{atomic_err}；直接写回失败：{direct_err}")
+                    })
+                }
+            }
+        }
+        None => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("删除新建文件失败：{e}")),
+        },
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LedgerData {
@@ -80,6 +136,137 @@ impl Store {
         if let Err(e) = fs::rename(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("替换 {} 失败：{e}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// 在 DSH 归档锁内执行事务，保证并发归档串行读取与提交。
+    pub(crate) fn with_dsh_archive_lock<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _guard = match DSH_ARCHIVE_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        f()
+    }
+
+    /// 严格读取 JSON：文件缺失返回 `Ok(None)`；存在但不可读或解析失败返回错误，绝不回退默认值。
+    pub(crate) fn read_strict<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {
+        let path = self.path(name);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "归档失败：读取 {name} 失败，拒绝覆盖：{e}（{}）",
+                    path.display()
+                ))
+            }
+        };
+        serde_json::from_slice::<T>(&bytes)
+            .map(Some)
+            .map_err(|e| format!("归档失败：{name} 已损坏，拒绝覆盖：{e}（{}）", path.display()))
+    }
+
+    /// 多文件事务写入：先为所有文件准备临时文件并快照原内容，再依次替换目标；
+    /// 任一提交失败时尽力回滚已提交文件并返回明确诊断。
+    pub(crate) fn write_json_files_checked(&self, files: &[(&str, String)]) -> Result<(), String> {
+        struct Planned<'a> {
+            name: &'a str,
+            path: PathBuf,
+            tmp: PathBuf,
+            original: Option<Vec<u8>>,
+            bytes: &'a [u8],
+        }
+
+        let mut planned: Vec<Planned<'_>> = Vec::with_capacity(files.len());
+        for (name, text) in files {
+            let path = self.path(name);
+            let tmp = path.with_extension("json.tmp");
+            let original = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!(
+                        "归档失败：读取原文件 {name} 以准备回滚失败：{e}（{}）",
+                        path.display()
+                    ))
+                }
+            };
+            planned.push(Planned {
+                name,
+                path,
+                tmp,
+                original,
+                bytes: text.as_bytes(),
+            });
+        }
+
+        // 两个临时文件全部写成功后才开始提交。
+        for item in &planned {
+            if let Err(e) = write_temp_file(&item.tmp, item.bytes) {
+                for cleanup in &planned {
+                    let _ = fs::remove_file(&cleanup.tmp);
+                }
+                return Err(format!(
+                    "归档失败：准备临时文件 {} 失败，未修改目标文件：{e}",
+                    item.tmp.display()
+                ));
+            }
+        }
+
+        let mut committed = 0usize;
+        for (idx, item) in planned.iter().enumerate() {
+            let rename_result = {
+                #[cfg(test)]
+                {
+                    if take_test_fail_rename(idx) {
+                        Err(std::io::Error::other("注入的提交失败"))
+                    } else {
+                        fs::rename(&item.tmp, &item.path)
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    fs::rename(&item.tmp, &item.path)
+                }
+            };
+            if let Err(e) = rename_result {
+                for cleanup in planned.iter().skip(idx) {
+                    let _ = fs::remove_file(&cleanup.tmp);
+                }
+                let mut rolled_back: Vec<&str> = Vec::new();
+                let mut rollback_errors: Vec<String> = Vec::new();
+                for done in planned.iter().take(committed).rev() {
+                    match restore_snapshot(&done.path, done.original.as_deref()) {
+                        Ok(()) => rolled_back.push(done.name),
+                        Err(rollback_err) => rollback_errors.push(format!(
+                            "{}（{}）：{rollback_err}",
+                            done.name,
+                            done.path.display()
+                        )),
+                    }
+                }
+                let mut message = format!(
+                    "归档失败：提交 {} 失败：{e}（{}）",
+                    item.name,
+                    item.path.display()
+                );
+                if committed == 0 {
+                    message.push_str("；未修改任何目标文件");
+                } else {
+                    if !rolled_back.is_empty() {
+                        message.push_str(&format!("；已回滚：{}", rolled_back.join("、")));
+                    }
+                    if !rollback_errors.is_empty() {
+                        message.push_str(&format!(
+                            "；回滚失败：{}（可能已部分写入，请检查磁盘文件）",
+                            rollback_errors.join("；")
+                        ));
+                    }
+                }
+                return Err(message);
+            }
+            committed += 1;
         }
         Ok(())
     }
@@ -173,6 +360,11 @@ impl Store {
         self.write("decisions.json", list);
     }
 
+    /// 写入决策记录并返回可报告的错误（供团队归档等调用方处理失败）。
+    pub fn try_save_decisions(&self, list: &[DecisionRecord]) -> Result<(), String> {
+        self.write_checked("decisions.json", list)
+    }
+
     pub fn save_research(&self, report: &ResearchReport) -> PathBuf {
         let safe = format!("{}_{}", report.symbol, chrono::Local::now().format("%Y%m%d_%H%M%S"));
         let json_path = self.root.join("research").join(format!("{safe}.json"));
@@ -200,11 +392,16 @@ impl Store {
     }
 
     pub fn save_agents(&self, analysis: &AgentAnalysis) {
+        let _ = self.try_save_agents(analysis);
+    }
+
+    /// 写入多智能体分析历史（最近 50 条）并返回可报告的错误。
+    pub fn try_save_agents(&self, analysis: &AgentAnalysis) -> Result<(), String> {
         let mut list = self.list_agents();
         list.retain(|a| !(a.symbol == analysis.symbol && a.generated_at == analysis.generated_at));
         list.insert(0, analysis.clone());
         list.truncate(50);
-        self.write("agents.json", &list);
+        self.write_checked("agents.json", &list)
     }
 
     pub fn list_agents(&self) -> Vec<AgentAnalysis> {
@@ -247,6 +444,11 @@ impl Store {
     /// 本地 RAG 知识库（独立 SQLite `data/kb.db`）。
     pub fn kb(&self) -> Result<crate::kb::KnowledgeBase, String> {
         crate::kb::KnowledgeBase::open(self.root.join("kb.db"))
+    }
+
+    /// 只读访问已有知识库（`data/kb.db`）：不创建目录、数据库或 WAL，缺库返回数据不可用。
+    pub fn kb_read_only(&self) -> Result<crate::kb::KnowledgeBase, String> {
+        crate::kb::KnowledgeBase::open_read_only(self.root.join("kb.db"))
     }
 
     pub fn schedules(&self) -> Vec<crate::schedule::ScheduledTask> {
@@ -468,7 +670,50 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].symbol, "000001");
     }
-    use super::*;
+
+    #[test]
+    fn kb_read_only_requires_existing_database_without_creating_files() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("vernier_kb_store_ro_{}_{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let missing = base.join("nested");
+        let store = Store { root: missing.clone() };
+        let err = store.kb_read_only().err().unwrap();
+        assert!(err.contains("不可用"));
+        assert!(!missing.exists());
+
+        let dir = base.join("existing");
+        fs::create_dir_all(&dir).unwrap();
+        let store = Store { root: dir.clone() };
+        assert!(store.kb_read_only().is_err());
+        assert!(!dir.join("kb.db").exists());
+        assert!(!dir.join("kb.db-wal").exists());
+        assert!(!dir.join("kb.db-shm").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kb_read_only_reads_existing_without_modifying_database() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("vernier_kb_store_ro_existing_{}_{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        {
+            let kb = store.kb().unwrap();
+            kb.ingest("research_report", "贵州茅台 深度研究", "600519", "2026-12-30", "贵州茅台 2026 年 ROE 保持高位，经营现金流稳定。").unwrap();
+        }
+        let db_path = dir.join("kb.db");
+        let before = fs::read(&db_path).unwrap();
+        let ro = store.kb_read_only().unwrap();
+        assert_eq!(ro.stats().unwrap().documents, 1);
+        assert!(!ro.search("茅台 ROE", 5).unwrap().is_empty());
+        assert!(ro.ingest("research_report", "新文档", "600519", "2026-12-31", "不应写入").is_err());
+        drop(ro);
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+        assert!(!dir.join("kb.db-wal").exists());
+        assert!(!dir.join("kb.db-shm").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn settings_and_journal_roundtrip() {

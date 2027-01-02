@@ -39,6 +39,8 @@ pub struct MarketService {
     hub: DataHub,
     db: MarketDb,
     cache_dir: PathBuf,
+    proxy: Option<String>,
+    read_only: bool,
     quote_cache: Mutex<HashMap<String, (i64, Quote)>>,
     kline_cache: Mutex<HashMap<String, (i64, Vec<Bar>)>>,
     intraday_cache: Mutex<HashMap<String, (i64, Intraday)>>,
@@ -136,11 +138,25 @@ impl MarketService {
             eprintln!("打开历史行情数据库失败({}): {e}，回退内存数据库", db_path.display());
             MarketDb::open_in_memory().expect("初始化内存 SQLite 失败")
         });
+        Self::with_db(proxy, db, cache_dir, false)
+    }
+
+    /// 面向智能体只读工具构建独立数据服务实例：使用独立内存 SQLite 与独立缓存，
+    /// 禁止任何磁盘写入（磁盘缓存、K 线 upsert、PIT 入库、历史同步与清理），
+    /// 仅允许内存缓存与内存合并。原实例的缓存、数据库与状态完全不受影响。
+    pub fn agent_read_only(&self) -> MarketService {
+        let db = MarketDb::open_in_memory().expect("初始化内存 SQLite 失败");
+        Self::with_db(self.proxy.as_deref(), db, PathBuf::new(), true)
+    }
+
+    fn with_db(proxy: Option<&str>, db: MarketDb, cache_dir: PathBuf, read_only: bool) -> Self {
         let history_status = db.build_status(365);
         Self {
             hub: DataHub::new(proxy),
             db,
             cache_dir,
+            proxy: proxy.map(|p| p.to_string()),
+            read_only,
             quote_cache: Mutex::new(HashMap::new()),
             kline_cache: Mutex::new(HashMap::new()),
             intraday_cache: Mutex::new(HashMap::new()),
@@ -181,6 +197,9 @@ impl MarketService {
     }
 
     pub fn clear_disk_cache(&self) -> Result<usize, String> {
+        if self.read_only {
+            return Err("只读数据服务禁止清理磁盘缓存".into());
+        }
         let n = self.db.cache_clear()?;
         self.quote_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.kline_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -201,6 +220,9 @@ impl MarketService {
     }
 
     fn disk_put<T: Serialize>(&self, key: &str, ts: i64, data: &T) {
+        if self.read_only {
+            return;
+        }
         let _ = self.db.cache_put(key, ts, data);
     }
 
@@ -334,6 +356,22 @@ impl MarketService {
                 if fresh.is_empty() {
                     return Err("K线返回为空".into());
                 }
+                if self.read_only {
+                    // 只读实例不落盘也不写数据库：仅与内存中已有的旧 K 线合并后留在内存缓存。
+                    let old = {
+                        let cache = self.kline_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.get(&key).map(|(_, bars)| bars.clone()).unwrap_or_default()
+                    };
+                    let have: std::collections::HashSet<String> = fresh.iter().map(|b| b.date.clone()).collect();
+                    let mut merged: Vec<Bar> = old.into_iter().filter(|b| !have.contains(&b.date)).collect();
+                    merged.extend(fresh);
+                    let result_bars = cache::normalize_bars(merged);
+                    {
+                        let mut cache = self.kline_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.insert(key, (now, result_bars.clone()));
+                    }
+                    return Ok(tail_bars(&result_bars, want));
+                }
                 let mut merged = Vec::new();
                 if let Ok(old) = self.db.load_bars(&s, pkey, KLINE_FULL) {
                     let have: std::collections::HashSet<String> = fresh.iter().map(|b| b.date.clone()).collect();
@@ -352,6 +390,18 @@ impl MarketService {
                 Ok(tail_bars(&result_bars, want))
             }
             Err(e) => {
+                // 只读实例网络失败时可用内存中已有 K 线回退（不读写磁盘历史库）。
+                if self.read_only {
+                    let cached = {
+                        let cache = self.kline_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        cache.get(&key).map(|(_, bars)| bars.clone())
+                    };
+                    if let Some(bars) = cached {
+                        if !bars.is_empty() {
+                            return Ok(tail_bars(&bars, want));
+                        }
+                    }
+                }
                 // 网络失败时以 SQLite 中真实历史数据只读回退。
                 if let Ok(bars) = self.db.load_bars(&s, pkey, KLINE_FULL) {
                     if !bars.is_empty() {
@@ -669,7 +719,9 @@ impl MarketService {
             }
         }
         let fetched = self.hub.fundamentals.call(|p| p.financial_history(&s, 40))?;
-        let _ = self.db.upsert_pit_financials(&s, &fetched);
+        if !self.read_only {
+            let _ = self.db.upsert_pit_financials(&s, &fetched);
+        }
         self.disk_put(&format!("pit_v1_{s}"), now, &fetched);
         self.pit_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(s.clone(), (now, fetched.clone()));
         Ok(fetched)
@@ -814,6 +866,9 @@ impl MarketService {
 
     /// 全市场历史日 K 同步入 SQLite。`history_days` 为保留自然日数，已当日同步且天数一致时跳过。
     pub fn sync_history(&self, history_days: u32, force: bool) -> Result<HistorySyncStatus, String> {
+        if self.read_only {
+            return Err("只读数据服务禁止同步历史行情".into());
+        }
         let days = history_days.clamp(30, 3650);
         let today = cache::today_prefix();
         // 一次性迁移旧版 JSON 月缓存并清理旧 JSON 缓存文件。
@@ -1290,5 +1345,198 @@ impl MarketService {
 
     pub fn sma_of(&self, bars: &[Bar], n: usize) -> Vec<f64> {
         sma(&bars.iter().map(|b| b.close).collect::<Vec<_>>(), n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{MarketDataProvider, ProviderChain};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct StubKline {
+        calls: Arc<AtomicUsize>,
+        bars: Vec<Bar>,
+    }
+
+    impl MarketDataProvider for StubKline {
+        fn name(&self) -> &'static str {
+            "stub-kline"
+        }
+
+        fn kline(&self, _symbol: &str, _period: Period, _limit: usize) -> Result<Vec<Bar>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.bars.clone())
+        }
+    }
+
+    struct StubPit {
+        calls: Arc<AtomicUsize>,
+        reports: Vec<PitFinancial>,
+    }
+
+    impl MarketDataProvider for StubPit {
+        fn name(&self) -> &'static str {
+            "stub-pit"
+        }
+
+        fn financial_history(&self, _symbol: &str, _limit: usize) -> Result<Vec<PitFinancial>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.reports.clone())
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("vernier_service_{tag}_{}_{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sample_bar(date: &str, close: f64) -> Bar {
+        Bar {
+            date: date.into(),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 100.0,
+            amount: close * 100.0,
+            turnover: 0.0,
+            change_pct: 0.0,
+            amplitude: 0.0,
+            volume_ratio: 0.0,
+        }
+    }
+
+    fn snapshot_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.push((path.clone(), std::fs::read(&path).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, &mut out);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn agent_read_only_has_no_disk_writes_and_keeps_original_isolated() {
+        let dir = temp_dir("readonly");
+        let normal = MarketService::new(None, &dir);
+        let mut ro = normal.agent_read_only();
+        // 原实例可正常写缓存；只读实例忽略磁盘缓存写入且看不到原实例数据。
+        normal.disk_put("probe_key", 123, &vec![1, 2, 3]);
+        assert!(normal.db.cache_get::<Vec<i32>>("probe_key").is_some());
+        assert!(ro.db.cache_get::<Vec<i32>>("probe_key").is_none());
+        ro.disk_put("probe_key", 456, &vec![9]);
+        assert!(ro.db.cache_get::<Vec<i32>>("probe_key").is_none());
+        assert_eq!(normal.db.cache_get::<Vec<i32>>("probe_key").unwrap().0, 123);
+        assert!(ro.clear_disk_cache().is_err());
+        assert!(normal.db.cache_get::<Vec<i32>>("probe_key").is_some());
+        assert!(ro.sync_history(365, true).is_err());
+        drop(normal);
+
+        // 后续所有只读实例操作均不得改变数据目录中的任何文件。
+        let before = snapshot_files(&dir);
+        let klines = Arc::new(AtomicUsize::new(0));
+        ro.hub.kline = ProviderChain::new(
+            "kline",
+            vec![Box::new(StubKline { calls: klines.clone(), bars: vec![sample_bar("2026-12-25", 10.5)] })],
+        );
+        let pit = Arc::new(AtomicUsize::new(0));
+        ro.hub.fundamentals = ProviderChain::new(
+            "fundamentals",
+            vec![Box::new(StubPit {
+                calls: pit.clone(),
+                reports: vec![PitFinancial {
+                    symbol: "600519".into(),
+                    report_date: "2026-09-30".into(),
+                    notice_date: "2026-10-25".into(),
+                    revenue: 100.0,
+                    ..Default::default()
+                }],
+            })],
+        );
+        assert_eq!(ro.kline("600519", Period::Daily, 10).unwrap().len(), 1);
+        assert_eq!(ro.pit_financials("600519", false).unwrap().len(), 1);
+        assert!(ro.pit_financials_cached("600519").len() == 1);
+        assert!(ro.pit_asof("600519", "2026-12-31").unwrap().is_none());
+        assert!(ro.sync_history(365, true).is_err());
+        assert!(ro.clear_disk_cache().is_err());
+        assert_eq!(klines.load(Ordering::SeqCst), 1);
+        assert_eq!(pit.load(Ordering::SeqCst), 1);
+        drop(ro);
+        assert_eq!(snapshot_files(&dir), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_read_only_kline_merges_in_memory_without_upsert() {
+        let dir = temp_dir("kline");
+        let normal = MarketService::new(None, &dir);
+        let mut ro = normal.agent_read_only();
+        let calls = Arc::new(AtomicUsize::new(0));
+        ro.hub.kline = ProviderChain::new(
+            "kline",
+            vec![Box::new(StubKline { calls: calls.clone(), bars: vec![sample_bar("2026-12-25", 10.5)] })],
+        );
+        // 模拟内存中已有但已过期的旧 K 线，验证只读实例会合并而非写入数据库。
+        ro.kline_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("600519:daily".into(), (0, vec![sample_bar("2026-12-24", 10.0)]));
+        let bars = ro.kline("600519", Period::Daily, 10).unwrap();
+        let dates: Vec<&str> = bars.iter().map(|b| b.date.as_str()).collect();
+        assert_eq!(dates, vec!["2026-12-24", "2026-12-25"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(ro.db.load_bars("600519", "daily", KLINE_FULL).unwrap().is_empty());
+        assert!(normal.db.load_bars("600519", "daily", KLINE_FULL).unwrap().is_empty());
+        // 第二次命中内存缓存，不再拉取。
+        assert_eq!(ro.kline("600519", Period::Daily, 10).unwrap().len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(ro);
+        drop(normal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normal_path_still_upserts_kline_and_pit() {
+        let dir = temp_dir("normal");
+        let mut normal = MarketService::new(None, &dir);
+        let kline_calls = Arc::new(AtomicUsize::new(0));
+        normal.hub.kline = ProviderChain::new(
+            "kline",
+            vec![Box::new(StubKline { calls: kline_calls.clone(), bars: vec![sample_bar("2026-12-25", 10.5)] })],
+        );
+        let pit_calls = Arc::new(AtomicUsize::new(0));
+        normal.hub.fundamentals = ProviderChain::new(
+            "fundamentals",
+            vec![Box::new(StubPit {
+                calls: pit_calls.clone(),
+                reports: vec![PitFinancial {
+                    symbol: "600519".into(),
+                    report_date: "2026-09-30".into(),
+                    notice_date: "2026-10-25".into(),
+                    revenue: 100.0,
+                    ..Default::default()
+                }],
+            })],
+        );
+        assert_eq!(normal.kline("600519", Period::Daily, 10).unwrap().len(), 1);
+        assert_eq!(normal.db.load_bars("600519", "daily", KLINE_FULL).unwrap().len(), 1);
+        assert_eq!(normal.pit_financials("600519", false).unwrap().len(), 1);
+        assert_eq!(normal.db.load_pit_financials("600519", 60).unwrap().len(), 1);
+        assert!(normal.db.cache_get::<Vec<PitFinancial>>("pit_v1_600519").is_some());
+        drop(normal);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

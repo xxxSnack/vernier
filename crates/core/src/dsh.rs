@@ -122,7 +122,7 @@ fn fresh_uuid() -> String {
 }
 
 /// 独占临时工作区：隔离 DSH_HOME、bridge 脚本、patch 与取消 control 目录。
-struct TempWorkspace {
+pub(crate) struct TempWorkspace {
     root: PathBuf,
     home: PathBuf,
     control: PathBuf,
@@ -173,18 +173,18 @@ fn secure_workspace_root(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn set_private_dir_mode(dir: &Path) -> Result<(), String> {
+pub(crate) fn set_private_dir_mode(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("设置私有目录权限失败: {e}"))
 }
 
 #[cfg(not(unix))]
-fn set_private_dir_mode(_dir: &Path) -> Result<(), String> {
+pub(crate) fn set_private_dir_mode(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn snapshot_credentials(workspace: &TempWorkspace, real_home: &Path) -> Result<PathBuf, String> {
+pub(crate) fn snapshot_credentials(workspace: &TempWorkspace, real_home: &Path) -> Result<PathBuf, String> {
     let source = real_home.join(".credentials.yaml");
     let dest = workspace.root.join("credentials.yaml");
     match fs::symlink_metadata(&source) {
@@ -220,7 +220,15 @@ fn snapshot_credentials(workspace: &TempWorkspace, real_home: &Path) -> Result<P
 }
 
 impl TempWorkspace {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn control(&self) -> &Path {
+        &self.control
+    }
+
+    pub(crate) fn create() -> Result<Self, String> {
         let base = std::env::temp_dir();
         for _ in 0..20 {
             let dir = base.join(format!(
@@ -262,7 +270,7 @@ impl TempWorkspace {
         Err("无法分配唯一 DSH 临时目录".into())
     }
 
-    fn cleanup(&self) {
+    pub(crate) fn cleanup(&self) {
         if self.cleaned.load(Ordering::Acquire) {
             return;
         }
@@ -290,7 +298,7 @@ impl Drop for TempWorkspace {
 }
 
 #[cfg(windows)]
-mod winjob {
+pub(crate) mod winjob {
     use super::*;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -417,25 +425,25 @@ mod winjob {
 }
 
 #[cfg(not(windows))]
-mod winjob {
+pub(crate) mod winjob {
     use super::*;
     pub struct Job;
     impl Job {
-        pub fn for_child(_child: &Child) -> Self {
+        pub(crate) fn for_child(_child: &Child) -> Self {
             Self
         }
-        pub fn terminate(&self) {}
-        pub fn close(&self) {}
+        pub(crate) fn terminate(&self) {}
+        pub(crate) fn close(&self) {}
     }
 }
 
 use winjob::Job;
 
 #[derive(Debug)]
-struct Launcher {
-    program: PathBuf,
-    prefix: Vec<OsString>,
-    envs: Vec<(OsString, OsString)>,
+pub(crate) struct Launcher {
+    pub(crate) program: PathBuf,
+    pub(crate) prefix: Vec<OsString>,
+    pub(crate) envs: Vec<(OsString, OsString)>,
     label: String,
 }
 
@@ -862,7 +870,7 @@ fn find_dsh_bin_js(bin_dir: &Path, cmd_text: Option<&str>) -> Option<PathBuf> {
     None
 }
 
-fn resolve_launcher(raw: &str) -> Result<Launcher, String> {
+pub(crate) fn resolve_launcher(raw: &str) -> Result<Launcher, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("DSH executable 路径为空".into());
@@ -944,7 +952,7 @@ fn resolve_launcher(raw: &str) -> Result<Launcher, String> {
     })
 }
 
-fn original_dsh_home() -> PathBuf {
+pub(crate) fn original_dsh_home() -> PathBuf {
     if let Some(v) = std::env::var_os("DSH_HOME").map(PathBuf::from) {
         if !v.as_os_str().is_empty() && !v.to_string_lossy().trim().is_empty() {
             return v;
@@ -957,7 +965,7 @@ fn original_dsh_home() -> PathBuf {
     home.join(".dsh")
 }
 
-fn path_str(p: &Path) -> String {
+pub(crate) fn path_str(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 

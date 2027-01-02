@@ -2,6 +2,10 @@
 //!
 //! 与 UI 完全解耦，可独立测试，也可被本地 REST/MCP 服务复用。
 
+pub mod agent_assets;
+pub mod agent_mcp;
+pub mod agent_runtime;
+pub mod agent_team;
 pub mod agents;
 pub mod ai;
 pub mod alert;
@@ -21,6 +25,7 @@ pub mod journal;
 pub mod llm;
 pub mod kb;
 pub mod notify;
+pub mod offload;
 pub mod optimizer;
 pub mod portfolio;
 pub mod providers;
