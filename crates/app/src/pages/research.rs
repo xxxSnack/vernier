@@ -7,6 +7,14 @@ use crate::icons::Icon;
 use gpui::{div, px, rgb, Animation, AnimationExt, ClickEvent, Context, Div, FontWeight};
 use std::time::Duration;
 
+fn format_kb_answer_md(answer: &str, mode: &str) -> String {
+    if mode != "llm" {
+        answer.replace("\r\n", "\n").replace('\n', "  \n")
+    } else {
+        answer.to_string()
+    }
+}
+
 impl VernierApp {
     pub fn page_research(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme();
@@ -36,7 +44,7 @@ impl VernierApp {
                 .child(div().flex().flex_row().items_center().gap(px(6.)).flex_wrap()
                     .child(tag(t, if ans.mode == "llm" { "LLM · 带引用" } else { "抽取式 · 带引用" }, t.accent))
                     .child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(ans.note.clone())))
-                .child(div().text_size(px(12.)).line_height(px(19.)).text_color(rgb(t.text)).child(ans.answer.clone()));
+                .child(markdown_view(t, eid("rs-kb-answer-md"), format_kb_answer_md(&ans.answer, &ans.mode)));
         }
         if !self.research.kb_hits.is_empty() {
             kb_card = kb_card.child(divider(t)).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.muted)).child(format!("引用片段（{}）", self.research.kb_hits.len())));
@@ -120,17 +128,17 @@ impl VernierApp {
                         .child(div().flex().flex_row().items_center().gap(px(4.))
                             .child(tag(t, format!("证据 {}", st.evidence_ids.len()), t.accent))
                             .child(tag(t, format!("计算 {}", st.calc_ids.len()), t.ma10))))
-                    .child(div().text_size(px(12.)).line_height(px(20.)).text_color(rgb(t.text)).child(st.summary.clone()))
+                    .child(markdown_view(t, eid(format!("rs-stage-md-{i}")), st.summary.clone()))
                     .when(!st.notes.is_empty(), |d| d.child({ let mut n = div().flex().flex_col().gap(px(2.)).w_full(); for x in &st.notes { n = n.child(div().text_size(px(10.5)).text_color(rgb(t.muted)).child(format!("· {}", x))); } n })),
             );
         }
         root = root.child(stages);
         // 证据台账
-        let ev_cols = [("ID", 40.0, false), ("阶段", 74.0, false), ("字段", 150.0, false), ("值", 220.0, false), ("期间", 98.0, false), ("来源", 200.0, false), ("层级", 84.0, false)];
+        let ev_cols = [("ID", 40.0, false), ("阶段", 74.0, false), ("字段", 150.0, false), ("值", 0.0, true), ("期间", 98.0, false), ("来源", 200.0, false), ("层级", 84.0, false)];
         let mut ev_rows = div().flex().flex_col().gap(px(1.)).w_full();
         for (i, e) in rep.evidence.iter().enumerate() {
             let cells = vec![
-                Cell::w(&e.id, 40.), Cell::w(&e.stage, 74.), Cell::w(&e.field, 150.), Cell::w(e.value.chars().take(42).collect::<String>(), 220.), Cell::w(e.period.chars().take(18).collect::<String>(), 98.),
+                Cell::w(&e.id, 40.), Cell::w(&e.stage, 74.), Cell::w(&e.field, 150.), Cell::flex(&e.value), Cell::w(e.period.chars().take(18).collect::<String>(), 98.),
                 Cell::w(e.source.chars().take(34).collect::<String>(), 200.), Cell::w(&e.tier, 84.).color(if e.tier == "已披露证实" { t.good } else if e.tier == "有依据的推断" { t.accent } else { t.warn }),
             ];
             ev_rows = ev_rows.child(table_row(t, &cells, i % 2 == 1));
@@ -152,7 +160,21 @@ impl VernierApp {
             for x in &rep.conflicts { c = c.child(div().text_size(px(12.)).text_color(rgb(t.warn)).child(format!("⚠ {}", x))); }
             root = root.child(card(t).child(section_header(t, "冲突与数据缺口", None).child(tag(t, format!("{} 条", rep.conflicts.len()), t.warn))).child(c));
         }
-        root = root.child(card(t).child(section_header(t, "Markdown 报告", None).child(tag(t, "data/reports", t.muted))).child(code_block(t, &rep.report_md)));
+        root = root.child(
+            card(t)
+                .child(section_header(t, "Markdown 报告", None).child(tag(t, "data/reports", t.muted)))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .bg(rgb(t.surface2))
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .child(markdown_view(t, eid("rs-report-md"), rep.report_md.clone())),
+                ),
+        );
         root
     }
 }

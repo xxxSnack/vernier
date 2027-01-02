@@ -66,6 +66,7 @@ impl VernierApp {
                         ),
                 );
             } else {
+                let streaming = self.ai.sending && is_last;
                 chat_box = chat_box.child(
                     div().flex().flex_row().items_start().gap(px(8.)).w_full()
                         .child(div().flex().items_center().justify_center().w(px(24.)).h(px(24.)).flex_none().rounded(px(7.)).bg(rgb(t.accent_soft)).text_color(rgb(t.accent_text)).text_size(px(10.)).font_weight(FontWeight::BOLD).child("AI"))
@@ -73,9 +74,10 @@ impl VernierApp {
                             div().flex().flex_col().gap(px(4.)).flex_1().min_w(px(0.))
                                 .child(div().flex().flex_row().items_center().gap(px(6.))
                                     .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.accent_text)).child(brand.clone()))
-                                    .child(div().text_size(px(9.5)).text_color(rgb(t.faint)).child(m.time.clone())))
-                                .child(div().w_full().p(px(10.)).rounded(px(10.)).bg(rgb(t.surface2)).border_1().border_color(rgb(t.border_soft))
-                                    .text_size(px(12.)).line_height(px(19.)).text_color(rgb(t.text)).child(if m.content.is_empty() && self.ai.sending && is_last { "正在生成…".to_string() } else if self.ai.sending && is_last { format!("{}▍", m.content) } else { m.content.clone() })),
+                                    .child(div().text_size(px(9.5)).text_color(rgb(t.faint)).child(m.time.clone()))
+                                    .when(streaming, |d| d.child(div().text_size(px(10.)).text_color(rgb(t.accent)).child("正在生成 ▍"))))
+                                .child(div().w_full().min_w(px(0.)).p(px(10.)).rounded(px(10.)).bg(rgb(t.surface2)).border_1().border_color(rgb(t.border_soft))
+                                    .child(markdown_view(t, eid(format!("ai-msg-md-{mi}")), m.content.clone()))),
                         ),
                 );
             }
