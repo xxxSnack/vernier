@@ -1,6 +1,6 @@
 # Vernier·微尔 — A-share research terminal
 
-> Native Windows and Linux A-share research terminal built with Rust, GPUI and SQLite. Real A-share market data, SQLite history, optional DeepSeek AI, local REST and 43-tool MCP server.
+> Native Windows and Linux A-share research terminal built with Rust, GPUI and SQLite. Real A-share market data, SQLite history, optional DeepSeek AI, local REST and MCP servers.
 
 ## Links
 - Website: https://yaoyue123.github.io/vernier/
@@ -17,7 +17,8 @@
 - Quant lab: 41 backtest strategies, 65 factors, reinforcement-learning experiments on local SQLite history.
 - AI: optional DeepSeek integration for multi-agent research, deep research reports, AI chat, screening and portfolio/review diagnosis.
 - Portfolio and review: trade replay, returns, drawdown, VaR/ES, stress tests, limit-up pools, sentiment cycle, sector rotation.
-- Automation: local read-only REST API and 43-tool MCP server at http://127.0.0.1:32170.
+- Automation: local REST and 56-tool MCP server (default http://127.0.0.1:32170). Some workflows call models or persist results.
+- Optional DSH agent offload: persistent assistant sessions, editable Markdown roles and skills, parallel research teams, and a separate 41-tool read-only MCP service on a dynamic loopback port. See docs/DSH-AGENT-OFFLOAD.zh-CN.md.
 
 ## Data and storage
 - Public A-share data interfaces with local SQLite history and cached fundamentals.

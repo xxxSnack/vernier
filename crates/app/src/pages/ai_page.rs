@@ -22,11 +22,18 @@ impl VernierApp {
         let mut root = div().flex().flex_col().gap(px(14.)).w_full();
         let llm = self.settings.llm_with_proxy();
         let brand = llm.display_brand();
-        let right = div().flex().flex_row().gap(px(6.))
-            .child(btn(t, "ai-export", "导出对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_chat(cx))))
-            .child(btn(t, "ai-clear", "清空对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_confirm(ConfirmDialog { title: "清空对话".into(), message: "将删除本地保存的全部 AI 对话记录，无法恢复。".into(), confirm_label: "清空".into(), danger: true, action: ConfirmAction::ClearChat }, cx))));
+        let right = if self.settings.dsh_agent_enabled {
+            div().flex().flex_row().gap(px(6.)).items_center()
+                .child(tag(t, "DSH 独立助手", t.accent))
+                .child(chip_btn(t, "ai-dsh-new-session", "新建会话", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_new_session(cx))))
+                .child(chip_btn(t, "ai-dsh-assets", "助理与资产", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dsh_show_assets(cx))))
+        } else {
+            div().flex().flex_row().gap(px(6.))
+                .child(btn(t, "ai-export", "导出对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_chat(cx))))
+                .child(btn(t, "ai-clear", "清空对话", false, self.ai.messages.is_empty()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_confirm(ConfirmDialog { title: "清空对话".into(), message: "将删除本地保存的全部 AI 对话记录，无法恢复。".into(), confirm_label: "清空".into(), danger: true, action: ConfirmAction::ClearChat }, cx))))
+        };
         root = root.child(page_title(t, "AI 助手", "", Some(right)));
-        if !llm.is_ready() {
+        if !self.settings.dsh_agent_enabled && !llm.is_ready() {
             root = root.child(div().flex().flex_row().items_center().justify_between().gap(px(8.)).w_full().px(px(13.)).py(px(9.)).rounded(px(9.)).bg(rgb(t.surface)).border_1().border_color(rgb(t.warn))
                 .child(div().flex().flex_col().gap(px(2.))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(t.text)).child(if llm.mode == LlmMode::Api { "尚未配置 DeepSeek API Key".to_string() } else { "DSH 套餐未配置可用模型（或尚未启用）".to_string() }))
@@ -34,7 +41,10 @@ impl VernierApp {
                 .child(btn(t, "ai-go-settings", format!("去配置 {}", llm.short_label()), true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| { this.settings_state.tab = 4; this.navigate(Page::Settings, cx); }))));
         }
 
-        // 左：对话
+        // 左：独立 DSH 助手（开关开启）/ 旧投研对话（开关关闭，保持原样）
+        let chat_card = if self.settings.dsh_agent_enabled {
+            crate::dsh_ui::render_chat_card(self, t, cx)
+        } else {
         let mut chat_box = div().flex().flex_col().gap(px(8.)).w_full();
         if self.ai.messages.is_empty() {
             chat_box = chat_box.child(
@@ -106,7 +116,7 @@ impl VernierApp {
                 this.ai_input.update(cx, |i, cx| i.set_text("今天大盘指数、市场情绪、热门板块和快讯要点是什么？", cx));
                 this.send_ai(cx);
             })));
-        let chat_card = card(t).flex_1().min_w(px(560.)).min_h(px(560.))
+        card(t).flex_1().min_w(px(560.)).min_h(px(560.))
             .child(section_header(t, "投研对话", None).child(div().flex().flex_row().items_center().gap(px(5.))
                 .child(tag(t, if llm.is_ready() { llm.model_label() } else { if llm.mode == LlmMode::Api { "未配置 Key".into() } else { "DSH 未就绪".into() } }, if llm.is_ready() { t.accent } else { t.warn }))
                 .child(tag(t, format!("{} 条消息", self.ai.messages.len()), t.muted))))
@@ -118,7 +128,8 @@ impl VernierApp {
             .child(div().flex().flex_row().items_center().gap(px(6.)).w_full()
                 .child(div().flex_1().child(self.ai_input.clone()))
                 .when(self.ai.sending, |d| d.child(btn_icon(t, "ai-stop", crate::icons::Icon::Stop, "停止生成", false, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop_ai(cx)))))
-                .when(!self.ai.sending, |d| d.child(btn(t, "ai-send", "发送", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_ai(cx))))));
+                .when(!self.ai.sending, |d| d.child(btn(t, "ai-send", "发送", true, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send_ai(cx))))))
+        };
 
         // 右：问财选股
         let mut nl_box = div().flex().flex_col().gap(px(8.)).w_full()
@@ -213,7 +224,10 @@ impl VernierApp {
                 )
             });
 
-        // 右栏：可引用数据 / 最近提问 / 模型用量
+        // 右栏：问财保持原逻辑；DSH 开启时显示真实 DSH 会话上下文，旧投研上下文仅在旧模式显示。
+        let info_card = if self.settings.dsh_agent_enabled {
+            crate::dsh_ui::render_context_card(self, t, cx)
+        } else {
         let mut source_pills = div().flex().flex_row().gap(px(5.)).flex_wrap().w_full();
         for name in ["实时行情", "历史 K 线", "财务 F10", "资金流向", "龙虎榜", "7x24 快讯", "复盘情绪"] {
             source_pills = source_pills.child(
@@ -262,6 +276,8 @@ impl VernierApp {
                     .child(metric(t, "消息", format!("{}", msg_count), None, None))
                     .child(metric(t, "字符", format!("{}", char_count), None, None))
                     .child(metric(t, "状态", if self.ai.sending { "生成中".to_string() } else if llm.is_ready() { "就绪".to_string() } else { "未配置".to_string() }, None, Some(if llm.is_ready() { t.good } else { t.warn })))));
+        info_card
+        };
 
         let right_col = div().flex().flex_col().gap(px(14.)).w(px(448.)).flex_none().child(nl_card).child(info_card);
         root.child(div().flex().flex_row().flex_wrap().gap(px(14.)).items_start().w_full().child(chat_card).child(right_col))

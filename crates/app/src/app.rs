@@ -132,6 +132,7 @@ impl VernierApp {
         let llm_fallback_input = make_input(cx, "备用模型（可选，主模型失败后自动重试）", &settings.llm.fallback_model, false);
         let llm_proxy_input = make_input(cx, "LLM 代理（可留空）", &settings.llm.proxy, false);
         let llm_dsh_exec_input = make_input(cx, "dsh（默认命令或本地可执行文件路径）", &settings.llm.dsh.executable, false);
+        let agent_dsh_exec_input = make_input(cx, "dsh（独立助手默认命令或本地可执行文件路径）", &settings.agent_dsh().executable, false);
         let proxy_input = make_input(cx, "HTTP 代理（如 http://127.0.0.1:7890，留空直连）", &settings.proxy, false);
         let webhook_url_input = make_input(cx, "Webhook URL（飞书 / 企业微信 / 钉钉 / 自定义）", &settings.webhook_url, false);
         let refresh_input = make_input(cx, "自动刷新秒数（0=关闭）", &settings.refresh_secs.to_string(), false);
@@ -158,11 +159,19 @@ impl VernierApp {
 
         let schedules_init = store.schedules();
         let dsh_probe_status = if settings.llm.dsh.models.is_empty() { DshProbeStatus::Idle } else { DshProbeStatus::Ready };
+        let agent_dsh_init = settings.agent_dsh().clone();
+        let agent_dsh_probe_status = if agent_dsh_init.models.is_empty() {
+            DshProbeStatus::Idle
+        } else {
+            DshProbeStatus::Ready
+        };
         let settings_state = SettingsState {
             schedules: schedules_init,
             draft_llm_mode: settings.llm.mode,
             dsh_draft: settings.llm.dsh.clone(),
             dsh_probe_status,
+            agent_dsh_draft: agent_dsh_init,
+            agent_dsh_probe_status,
             ..Default::default()
         };
         let mut app = Self {
@@ -196,6 +205,7 @@ impl VernierApp {
             portfolio: PortfolioState { ledger, ..Default::default() },
             news: NewsState { report_kind: "industry".into(), ..Default::default() },
             ai: AiState { messages: chat, ..Default::default() },
+            dsh: crate::dsh_ui::DshUiState::new(cx),
             settings_state,
             tick_seconds: 0,
             source_statuses: Vec::new(),
@@ -219,6 +229,8 @@ impl VernierApp {
             llm_proxy_input,
             llm_dsh_exec_input,
             dsh_models_scroll: gpui::ScrollHandle::new(),
+            agent_dsh_exec_input,
+            agent_dsh_models_scroll: gpui::ScrollHandle::new(),
             proxy_input,
             webhook_url_input,
             refresh_input,
@@ -290,14 +302,36 @@ impl VernierApp {
                 cx.notify();
             }
         }));
-        subs.push(cx.on_app_quit(|_this, _cx| async move {
+        subs.push(cx.subscribe(&app.agent_dsh_exec_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Changed) {
+                let draft = &mut this.settings_state.agent_dsh_draft;
+                let previous = draft.executable_path();
+                draft.executable = this.agent_dsh_exec_input.read(cx).text();
+                draft.normalize_executable();
+                if draft.executable == previous {
+                    return;
+                }
+                draft.allowed.clear();
+                draft.apply_discovery(Vec::new());
+                this.settings_state.agent_dsh_notice = Some("独立助手的 DSH 路径已更改，请刷新模型并重新选择。".into());
+                this.settings_state.agent_dsh_discover_seq = this.settings_state.agent_dsh_discover_seq.wrapping_add(1);
+                this.settings_state.agent_dsh_discovering = false;
+                this.settings_state.agent_dsh_probe_status = DshProbeStatus::Idle;
+                this.settings_state.agent_dsh_probe_error = None;
+                cx.notify();
+            }
+        }));
+        subs.push(cx.on_app_quit(|this, _cx| {
+            this.dsh.shutdown();
             let _ = vernier_core::dsh::shutdown();
+            async move {}
         }));
         subs.push(cx.observe(&app.screen_pe_max_input, |_this, _, cx| cx.notify()));
         subs.push(cx.observe(&app.screen_cap_min_input, |_this, _, cx| cx.notify()));
         subs.push(cx.observe(&app.screen_chg_min_input, |_this, _, cx| cx.notify()));
         subs.push(cx.subscribe(&app.history_days_input, |this, _, ev: &InputEvent, cx| if matches!(ev, InputEvent::Submit) { this.save_history_settings(cx) }));
         app._subscriptions = subs;
+        crate::dsh_ui::init(&mut app, cx);
         app
     }
 
@@ -372,6 +406,8 @@ impl VernierApp {
         if self.settings.auto_start_api {
             self.start_api(cx);
         }
+        // 独立 AI 助手：启动时若开关已开启则与开关共用初始化启动本地运行时。
+        crate::dsh_ui::on_settings_changed(self, cx);
         // 全市场历史日 K（SQLite）：启动即复用当日数据；缺失/跨日时后台按保留天数同步。
         let svc_bg = self.svc.clone();
         let history_days = self.settings.history_days.clamp(30, 3650);
@@ -505,7 +541,9 @@ impl VernierApp {
                     self.run_screen(cx, false);
                 }
             }
-            Page::Ai => {}
+            Page::Ai => {
+                crate::dsh_ui::on_open_ai_page(self, cx);
+            }
             Page::Signal => {
                 if !self.signal.ran && !self.signal.loading {
                     self.run_signal_monitor(cx);
@@ -517,6 +555,9 @@ impl VernierApp {
                 }
             }
             Page::Agents => {
+                if self.settings.dsh_agent_enabled {
+                    crate::dsh_team::on_open_agents_page(self, cx);
+                }
                 if self.agents.history.is_empty() {
                     self.agents.history = self.store.list_agents();
                 }
@@ -1634,6 +1675,11 @@ impl VernierApp {
     }
 
     pub fn run_agents(&mut self, cx: &mut Context<Self>) {
+        if self.settings.dsh_agent_enabled {
+            // 独立开关开启时接管多智能体页：由 DSH 自定义团队运行；原模式状态与回调完全隔离。
+            self.run_dsh_team(cx);
+            return;
+        }
         if self.agents.running {
             return;
         }
@@ -1647,6 +1693,8 @@ impl VernierApp {
         self.agents.error = None;
         self.agents.elapsed_ms = None;
         self.agents.started_at = Some(std::time::Instant::now());
+        self.agents.generation = self.agents.generation.wrapping_add(1);
+        let generation = self.agents.generation;
         cx.notify();
         let svc = self.svc.clone();
         let store = self.store.clone();
@@ -1660,6 +1708,10 @@ impl VernierApp {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
+                // 过期回调（例如已切换到 DSH 团队模式）不得覆盖当前状态或忙碌标记。
+                if this.agents.generation != generation || this.settings.dsh_agent_enabled {
+                    return;
+                }
                 match res {
                     Ok((analysis, perf)) => {
                         this.agents.analysis = Some(analysis);
@@ -1899,6 +1951,10 @@ impl VernierApp {
     // ----------------------------------------------------------------- AI 助手
 
     pub fn send_ai(&mut self, cx: &mut Context<Self>) {
+        // 独立 DSH 助手开启时左栏已切换；禁止旧输入框/快捷键/旧回调误触发旧 AI 调用。
+        if self.settings.dsh_agent_enabled {
+            return;
+        }
         if self.ai.sending {
             return;
         }
@@ -2199,6 +2255,11 @@ impl VernierApp {
         // 导入/恢复快照时保留本机已信任的 DSH 可执行路径，绝不因导入文件指定路径而启动程序。
         settings.llm.dsh.executable = self.settings.llm.dsh.executable_path();
         settings.llm.normalize();
+        if let Some(agent_dsh) = settings.dsh_agent_model.as_mut() {
+            agent_dsh.executable = self.settings.agent_dsh().executable_path();
+            agent_dsh.normalize_executable();
+            agent_dsh.reconcile_selection();
+        }
         if let Err(e) = self.store.try_save_settings(&settings) {
             self.set_toast(format!("设置保存失败：{e}"), cx);
             cx.notify();
@@ -2206,6 +2267,7 @@ impl VernierApp {
         }
         let old_mode = self.settings.llm.mode;
         let old_dsh = self.settings.llm.dsh.clone();
+        let old_agent_dsh = self.settings.agent_dsh().clone();
         self.settings = settings;
         self.settings_state.draft_llm_mode = self.settings.llm.mode;
         self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
@@ -2214,9 +2276,24 @@ impl VernierApp {
         self.settings_state.dsh_probe_status = if self.settings.llm.dsh.models.is_empty() { DshProbeStatus::Idle } else { DshProbeStatus::Ready };
         self.settings_state.dsh_probe_error = None;
         self.settings_state.dsh_notice = None;
+        let agent_dsh_effective = self.settings.agent_dsh().clone();
+        self.settings_state.agent_dsh_draft = agent_dsh_effective.clone();
+        self.settings_state.agent_dsh_discover_seq = self.settings_state.agent_dsh_discover_seq.wrapping_add(1);
+        self.settings_state.agent_dsh_discovering = false;
+        self.settings_state.agent_dsh_probe_status = if agent_dsh_effective.models.is_empty() {
+            DshProbeStatus::Idle
+        } else {
+            DshProbeStatus::Ready
+        };
+        self.settings_state.agent_dsh_probe_error = None;
+        self.settings_state.agent_dsh_notice = None;
         self.invalidate_llm_test_state();
         self.llm_dsh_exec_input.update(cx, |i, cx| i.set_text(self.settings.llm.dsh.executable.clone(), cx));
-        if old_mode != self.settings.llm.mode || old_dsh != self.settings.llm.dsh {
+        self.agent_dsh_exec_input.update(cx, |i, cx| i.set_text(agent_dsh_effective.executable.clone(), cx));
+        if old_mode != self.settings.llm.mode
+            || old_dsh != self.settings.llm.dsh
+            || old_agent_dsh != *self.settings.agent_dsh()
+        {
             let _ = vernier_core::dsh::invalidate();
         }
         self.proxy_input.update(cx, |i, cx| i.set_text(self.settings.proxy.clone(), cx));
@@ -2244,6 +2321,8 @@ impl VernierApp {
         self.dash = DashboardState::default();
         self.apply_theme(cx);
         self.refresh_dashboard(cx);
+        // 开关/快照可能启用或关闭独立助手；关闭会取消任务并失效回调。
+        crate::dsh_ui::on_settings_changed(self, cx);
         // 导入/重置本身不触发 DSH 自动探测或程序执行。
         cx.notify();
         true
@@ -2494,6 +2573,12 @@ impl VernierApp {
         self.settings = next;
         if draft_mode == LlmMode::Dsh {
             self.settings_state.dsh_draft = self.settings.llm.dsh.clone();
+            if self.settings.dsh_agent_model.is_none() && old_dsh != self.settings.llm.dsh {
+                self.reset_agent_dsh_draft_to_effective(
+                    cx,
+                    Some("旧 DSH 配置已更新；独立助手当前继承该配置，已同步独立草稿（不影响旧 DSH 配置与保存结果）。".into()),
+                );
+            }
         }
         if old_mode != self.settings.llm.mode || old_dsh != self.settings.llm.dsh {
             let _ = vernier_core::dsh::invalidate();
@@ -2502,8 +2587,87 @@ impl VernierApp {
         self.agents.use_llm = ready;
         self.research.use_llm = ready;
         self.invalidate_llm_test_state();
+        crate::dsh_ui::on_settings_changed(self, cx);
         let msg = format!("{} 配置已保存：{}", self.settings.llm.mode.label(), self.settings.llm.label());
         self.set_toast(msg, cx);
+    }
+
+    /// 将独立助手草稿同步为设置中当前生效的配置（继承或独立配置），不改旧 DSH 草稿。
+    fn reset_agent_dsh_draft_to_effective(&mut self, cx: &mut Context<Self>, notice: Option<String>) {
+        let effective = self.settings.agent_dsh().clone();
+        self.settings_state.agent_dsh_discover_seq = self.settings_state.agent_dsh_discover_seq.wrapping_add(1);
+        self.settings_state.agent_dsh_discovering = false;
+        self.settings_state.agent_dsh_probe_status = if effective.models.is_empty() {
+            DshProbeStatus::Idle
+        } else {
+            DshProbeStatus::Ready
+        };
+        self.settings_state.agent_dsh_probe_error = None;
+        self.settings_state.agent_dsh_draft = effective.clone();
+        self.settings_state.agent_dsh_notice = notice;
+        self.agent_dsh_exec_input
+            .update(cx, |i, cx| i.set_text(effective.executable.clone(), cx));
+    }
+
+    /// 独立保存独立 AI 助手的 DSH 模型配置到 `settings.dsh_agent_model`：
+    /// 不改变 `llm.mode`、`llm.dsh`、旧 DSH 草稿与旧输入框，也不要求 API Key。
+    pub fn save_agent_dsh_model(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        let old_effective = next.agent_dsh().clone();
+        let mut dsh = self.settings_state.agent_dsh_draft.clone();
+        dsh.executable = self.agent_dsh_exec_input.read(cx).text();
+        dsh.normalize_executable();
+        dsh.reconcile_selection();
+        next.dsh_agent_model = Some(dsh.clone());
+        if let Err(e) = self.store.try_save_settings(&next) {
+            self.set_toast(format!("保存独立助手模型配置失败：{e}"), cx);
+            cx.notify();
+            return;
+        }
+        let selection_ok = dsh.is_selection_valid();
+        let label = dsh.selection_label();
+        self.settings = next;
+        self.settings_state.agent_dsh_draft = dsh;
+        self.settings_state.agent_dsh_notice = None;
+        self.settings_state.agent_dsh_probe_error = None;
+        if old_effective != *self.settings.agent_dsh() {
+            let _ = vernier_core::dsh::invalidate();
+        }
+        crate::dsh_ui::on_settings_changed(self, cx);
+        if selection_ok {
+            self.set_toast(format!("独立助手模型配置已保存：{label}（不影响常规后端与旧 DSH 配置）"), cx);
+        } else {
+            self.set_toast("独立助手模型配置已保存，但当前未选择有效模型（不影响常规后端与旧 DSH 配置）", cx);
+        }
+        cx.notify();
+    }
+
+    /// 清除独立模型配置，恢复继承 `llm.dsh`。
+    pub fn reset_agent_dsh_to_inherit(&mut self, cx: &mut Context<Self>) {
+        if self.settings.dsh_agent_model.is_none() {
+            self.reset_agent_dsh_draft_to_effective(cx, Some("当前已继承常规 DSH 模型。".into()));
+            cx.notify();
+            return;
+        }
+        let mut next = self.settings.clone();
+        let old_effective = next.agent_dsh().clone();
+        next.dsh_agent_model = None;
+        if let Err(e) = self.store.try_save_settings(&next) {
+            self.set_toast(format!("恢复继承常规 DSH 模型失败：{e}"), cx);
+            cx.notify();
+            return;
+        }
+        self.settings = next;
+        self.reset_agent_dsh_draft_to_effective(
+            cx,
+            Some("已恢复继承常规 DSH 模型（旧 DSH 配置与草稿未被修改）。".into()),
+        );
+        if old_effective != *self.settings.agent_dsh() {
+            let _ = vernier_core::dsh::invalidate();
+        }
+        crate::dsh_ui::on_settings_changed(self, cx);
+        self.set_toast("独立助手已恢复继承常规 DSH 模型", cx);
+        cx.notify();
     }
 
     pub fn apply_llm_preset(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -2772,6 +2936,112 @@ impl VernierApp {
     pub fn set_dsh_draft_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
         if self.settings_state.dsh_draft.set_reasoning_effort(effort) {
             self.invalidate_llm_test_state();
+        }
+        cx.notify();
+    }
+
+    /// 手动探测独立助手专用 DSH 模型目录；只更新独立草稿，不触碰旧 DSH 草稿/后端选择。
+    pub fn start_agent_dsh_discovery(&mut self, cx: &mut Context<Self>) {
+        if self.settings_state.agent_dsh_discovering {
+            return;
+        }
+        let mut probe_cfg = self.settings_state.agent_dsh_draft.clone();
+        probe_cfg.executable = self.agent_dsh_exec_input.read(cx).text();
+        probe_cfg.normalize_executable();
+        let exec_norm = probe_cfg.executable.clone();
+        self.settings_state.agent_dsh_draft.executable = exec_norm.clone();
+        let seq = self.settings_state.agent_dsh_discover_seq.wrapping_add(1);
+        self.settings_state.agent_dsh_discover_seq = seq;
+        self.settings_state.agent_dsh_discovering = true;
+        self.settings_state.agent_dsh_probe_status = DshProbeStatus::Discovering;
+        self.settings_state.agent_dsh_probe_error = None;
+        self.settings_state.agent_dsh_notice = None;
+        cx.notify();
+        let task = cx.background_spawn(async move { vernier_core::dsh::discover(&probe_cfg) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.settings_state.agent_dsh_discover_seq != seq {
+                    return;
+                }
+                let cur_exec = {
+                    let raw = this.agent_dsh_exec_input.read(cx).text();
+                    let mut c = this.settings_state.agent_dsh_draft.clone();
+                    c.executable = raw;
+                    c.executable_path()
+                };
+                if cur_exec != exec_norm {
+                    this.settings_state.agent_dsh_discovering = false;
+                    if this.settings_state.agent_dsh_probe_status == DshProbeStatus::Discovering {
+                        this.settings_state.agent_dsh_probe_status = DshProbeStatus::Idle;
+                    }
+                    cx.notify();
+                    return;
+                }
+                this.settings_state.agent_dsh_discovering = false;
+                match res {
+                    Ok(models) => {
+                        let prev_selection = {
+                            let d = &this.settings_state.agent_dsh_draft;
+                            (d.provider.clone(), d.model.clone(), d.reasoning_effort.clone(), d.is_selection_valid())
+                        };
+                        let prev_label = if prev_selection.0.is_empty() || prev_selection.1.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}/{}", prev_selection.0.trim(), prev_selection.1.trim())
+                        };
+                        this.settings_state.agent_dsh_draft.apply_discovery(models);
+                        let d = &this.settings_state.agent_dsh_draft;
+                        let new_label = if d.is_selection_valid() { d.selection_label() } else { String::new() };
+                        let allowed_cnt = d.models.iter().filter(|m| d.is_allowed(&m.provider, &m.model)).count();
+                        let count = d.models.len();
+                        this.settings_state.agent_dsh_notice = if count == 0 {
+                            Some("独立助手未发现任何 DSH 模型：请确认 DSH 已安装并支持模型列表，或点击「刷新模型」重试。".into())
+                        } else if !prev_label.is_empty() && new_label.is_empty() {
+                            Some(format!("独立助手原选择 {prev_label} 已停用、已不在最新目录中或推理强度无效，已清空当前模型（不会自动切换到其他模型）。"))
+                        } else if allowed_cnt == 0 {
+                            Some(format!("共发现 {count} 个模型，默认均未允许；请为需要的模型开启「允许」，再点击「选择」设为当前模型。"))
+                        } else {
+                            None
+                        };
+                        this.settings_state.agent_dsh_probe_status = DshProbeStatus::Ready;
+                    }
+                    Err(e) => {
+                        this.settings_state.agent_dsh_probe_status = DshProbeStatus::Failed;
+                        this.settings_state.agent_dsh_probe_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_agent_dsh_model_allowed(&mut self, provider: &str, model: &str, cx: &mut Context<Self>) {
+        let d = &mut self.settings_state.agent_dsh_draft;
+        let next = !d.is_allowed(provider, model);
+        let selected = d.provider.trim() == provider.trim() && d.model.trim() == model.trim();
+        d.set_allowed(provider, model, next);
+        self.settings_state.agent_dsh_notice = if !next && selected {
+            Some("已停用独立助手当前模型并清空选择；不会自动切换到其他模型。".into())
+        } else if next && d.provider.is_empty() {
+            Some("已允许该模型；请在列表中点「选择」设为独立助手当前模型（不会自动选择）。".into())
+        } else {
+            None
+        };
+        cx.notify();
+    }
+
+    pub fn select_agent_dsh_draft_model(&mut self, provider: &str, model: &str, cx: &mut Context<Self>) {
+        if self.settings_state.agent_dsh_draft.select_model(provider, model) {
+            self.settings_state.agent_dsh_notice = None;
+        }
+        cx.notify();
+    }
+
+    pub fn set_agent_dsh_draft_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
+        if self.settings_state.agent_dsh_draft.set_reasoning_effort(effort) {
+            self.settings_state.agent_dsh_notice = None;
         }
         cx.notify();
     }
@@ -3755,6 +4025,7 @@ impl gpui::Render for VernierApp {
 
 impl Drop for VernierApp {
     fn drop(&mut self) {
+        self.dsh.shutdown();
         let _ = vernier_core::dsh::shutdown();
     }
 }

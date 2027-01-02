@@ -1,6 +1,6 @@
 //! 应用配置与数据目录（便携优先：默认放在 exe 同目录 data/，可用 VERNIER_HOME 覆盖）。
 
-use crate::llm::LlmConfig;
+use crate::llm::{DshConfig, LlmConfig};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -56,6 +56,12 @@ pub struct Settings {
     pub notify_signal: bool,
     #[serde(default = "default_true")]
     pub notify_popup: bool,
+    /// 独立 AI 助手（DSH 本地智能体卸载）开关：与 `llm.mode` 及旧 AI 助手完全独立，旧配置缺失为 false。
+    #[serde(default)]
+    pub dsh_agent_enabled: bool,
+    /// 独立 AI 助手专用 DSH 模型配置；`None` 表示继承 `llm.dsh`，独立保存后优先使用且不改动旧 DSH 配置。
+    #[serde(default)]
+    pub dsh_agent_model: Option<DshConfig>,
     /// 告警 Webhook：可选推送到飞书 / 企业微信 / 钉钉 / 自定义服务。
     #[serde(default)]
     pub webhook_enabled: bool,
@@ -129,6 +135,8 @@ impl Default for Settings {
             notify_ratio: true,
             notify_signal: true,
             notify_popup: true,
+            dsh_agent_enabled: false,
+            dsh_agent_model: None,
             webhook_enabled: false,
             webhook_kind: default_webhook_kind(),
             webhook_url: String::new(),
@@ -137,6 +145,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 独立 AI 助手使用的 DSH 配置：有独立保存的配置时优先使用，否则继承 `llm.dsh`。
+    pub fn agent_dsh(&self) -> &DshConfig {
+        self.dsh_agent_model.as_ref().unwrap_or(&self.llm.dsh)
+    }
+
     pub fn is_dark(&self) -> bool {
         self.theme == "dark"
     }
@@ -225,4 +238,66 @@ pub fn data_dir() -> PathBuf {
         }
     }
     PathBuf::from("data")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dsh_agent_enabled_defaults_false_and_roundtrips_independently_from_llm_mode() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.dsh_agent_enabled);
+        assert!(!Settings::default().dsh_agent_enabled);
+
+        let mut s = Settings::default();
+        s.dsh_agent_enabled = true;
+        s.llm.mode = crate::llm::LlmMode::Api;
+        let encoded = serde_json::to_string(&s).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.dsh_agent_enabled);
+        assert_eq!(decoded.llm.mode, crate::llm::LlmMode::Api);
+        assert!(decoded.dsh_agent_model.is_none());
+    }
+
+    #[test]
+    fn dsh_agent_model_defaults_none_inherits_and_overrides_llm_dsh() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.dsh_agent_model.is_none());
+        assert!(Settings::default().dsh_agent_model.is_none());
+
+        let mut s = Settings::default();
+        s.llm.mode = crate::llm::LlmMode::Dsh;
+        s.llm.dsh.executable = "legacy-dsh".into();
+        s.llm.dsh.provider = "legacy-provider".into();
+        s.llm.dsh.model = "legacy-model".into();
+        s.llm.dsh.reasoning_effort = "high".into();
+        // 无独立配置时继承 llm.dsh。
+        assert_eq!(s.agent_dsh(), &s.llm.dsh);
+        assert_eq!(s.agent_dsh().executable, "legacy-dsh");
+        assert_eq!(s.agent_dsh().model, "legacy-model");
+
+        // 独立保存后优先使用，且不改变旧 llm.dsh / llm.mode / API Key。
+        let mut independent = DshConfig::default();
+        independent.executable = "agent-dsh".into();
+        independent.provider = "agent-provider".into();
+        independent.model = "agent-model".into();
+        s.llm.api_key = "should-stay".into();
+        s.dsh_agent_model = Some(independent.clone());
+        assert_eq!(s.agent_dsh(), &independent);
+        assert_eq!(s.llm.dsh.executable, "legacy-dsh");
+        assert_eq!(s.llm.dsh.provider, "legacy-provider");
+        assert_eq!(s.llm.dsh.model, "legacy-model");
+        assert_eq!(s.llm.dsh.reasoning_effort, "high");
+        assert_eq!(s.llm.mode, crate::llm::LlmMode::Dsh);
+        assert_eq!(s.llm.api_key, "should-stay");
+
+        let encoded = serde_json::to_string(&s).unwrap();
+        let decoded: Settings = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.dsh_agent_model.as_ref(), Some(&independent));
+        assert_eq!(decoded.agent_dsh(), &independent);
+        assert_eq!(decoded.llm.dsh, s.llm.dsh);
+        assert_eq!(decoded.llm.mode, s.llm.mode);
+        assert_eq!(decoded.llm.api_key, "should-stay");
+    }
 }

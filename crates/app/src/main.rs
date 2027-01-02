@@ -3,6 +3,8 @@
 
 mod app;
 mod chart;
+mod dsh_team;
+mod dsh_ui;
 mod icons;
 mod pages;
 mod state;

@@ -3,10 +3,10 @@
 
 use crate::domain::ResearchReport;
 use crate::llm::LlmConfig;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -42,10 +42,42 @@ pub struct RagAnswer {
 pub struct KnowledgeBase {
     conn: Mutex<Connection>,
     path: String,
+    read_only: bool,
 }
 
 fn err(e: impl std::fmt::Display) -> String {
     format!("知识库 SQLite: {e}")
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn immutable_uri(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|d| d.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let text = abs.to_string_lossy();
+    let text = text.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| {
+        text.strip_prefix(r"\\?\").map(|rest| rest.to_string()).unwrap_or_else(|| text.to_string())
+    });
+    let mut normalized = text.replace('\\', "/");
+    if !normalized.starts_with('/') {
+        normalized.insert(0, '/');
+    }
+    let mut encoded = String::with_capacity(normalized.len() + 24);
+    for b in normalized.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("file://{encoded}?immutable=1")
 }
 
 /// 中文按二元字符组切分，英文/数字按单词小写切分。
@@ -130,14 +162,59 @@ impl KnowledgeBase {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path).map_err(err)?;
-        let kb = Self { conn: Mutex::new(conn), path: path.display().to_string() };
+        let kb = Self { conn: Mutex::new(conn), path: path.display().to_string(), read_only: false };
         kb.init()?;
         Ok(kb)
     }
 
+    /// 只读打开已存在的知识库：不创建或修改任何磁盘文件（包括 `-wal`/`-shm`），缺库或非知识库返回“数据不可用”。
+    ///
+    /// 仅接受已正常关闭并合并 WAL 的库（不存在 `-wal`），以 SQLite `immutable=1` 只读 URI 打开。
+    /// 若检测到 `-wal`（存在活跃写入、崩溃残留或未合并日志），安全拒绝打开：SQLite 普通只读连接
+    /// 在 WAL 模式下仍可能改写共享内存索引 `-shm` 或尝试恢复，无法保证不写盘。
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(format!("知识库数据不可用：{} 不存在", path.display()));
+        }
+        let wal = sidecar_path(path, "-wal");
+        if wal.exists() {
+            return Err(format!(
+                "知识库数据不可用：{} 存在未合并的 WAL 文件，已拒绝只读打开以避免修改共享内存或日志文件",
+                path.display()
+            ));
+        }
+        // 无 WAL 时使用 immutable 只读 URI，避免 SQLite 在打开/关闭/查询时生成或修改 -wal/-shm。
+        let uri = immutable_uri(path);
+        let conn = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
+            .map_err(|e| format!("知识库数据不可用：打开 {} 失败：{e}", path.display()))?;
+        let kb = Self { conn: Mutex::new(conn), path: path.display().to_string(), read_only: true };
+        kb.ensure_schema_available()?;
+        // 打开期间若出现 WAL（并发写入），不返回基于旧快照的只读句柄。
+        if sidecar_path(path, "-wal").exists() {
+            return Err(format!(
+                "知识库数据不可用：{} 在只读打开期间出现未合并的 WAL 文件",
+                path.display()
+            ));
+        }
+        Ok(kb)
+    }
+
+    fn ensure_schema_available(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| format!("知识库数据不可用：{e}"))?;
+        let found: Option<String> = conn
+            .query_row("SELECT name FROM sqlite_master WHERE type='table' AND name='kb_chunks'", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| format!("知识库数据不可用：{e}"))?;
+        if found.is_none() {
+            return Err("知识库数据不可用：缺少 kb_chunks 表".into());
+        }
+        Ok(())
+    }
+
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(err)?;
-        let kb = Self { conn: Mutex::new(conn), path: ":memory:".into() };
+        let kb = Self { conn: Mutex::new(conn), path: ":memory:".into(), read_only: false };
         kb.init()?;
         Ok(kb)
     }
@@ -168,6 +245,9 @@ impl KnowledgeBase {
 
     /// 写入一份文档（同 source/title/symbol/date 覆盖旧块）。
     pub fn ingest(&self, source: &str, title: &str, symbol: &str, date: &str, text: &str) -> Result<usize, String> {
+        if self.read_only {
+            return Err("只读知识库禁止写入".into());
+        }
         let chunks = chunk_text(text, 420);
         if chunks.is_empty() {
             return Err("文档内容为空".into());
@@ -362,5 +442,114 @@ mod tests {
         assert_eq!(ans.mode, "extractive");
         assert!(ans.answer.contains("[1]"));
         assert!(kb.stats().unwrap().documents == 2);
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut entries: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn read_only_open_requires_existing_db_and_rejects_writes() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("vernier_kb_ro_{}_{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let missing_dir = dir.join("nested");
+        let missing_db = missing_dir.join("kb.db");
+        let err = KnowledgeBase::open_read_only(&missing_db).err().unwrap();
+        assert!(err.contains("不可用"));
+        assert!(!missing_dir.exists());
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        assert!(KnowledgeBase::open_read_only(&missing_db).is_err());
+        assert!(!missing_db.exists());
+        std::fs::remove_dir_all(&missing_dir).unwrap();
+
+        let path = dir.join("kb.db");
+        {
+            let kb = KnowledgeBase::open(&path).unwrap();
+            kb.ingest("research_report", "贵州茅台 深度研究", "600519", "2026-12-30", "贵州茅台 2026 年 ROE 保持高位，经营现金流稳定，渠道库存改善。").unwrap();
+        }
+        // 正常关闭后 WAL 已合并并清理，库应可只读查询，且打开/查询/关闭全程不写盘、不生成旁路文件。
+        assert_eq!(dir_entries(&dir), vec!["kb.db".to_string()]);
+        let db_before = std::fs::read(&path).unwrap();
+        let mtime_before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let ro = KnowledgeBase::open_read_only(&path).unwrap();
+        assert_eq!(ro.stats().unwrap().documents, 1);
+        assert!(!ro.search("茅台 ROE", 5).unwrap().is_empty());
+        assert_eq!(ro.documents().unwrap().len(), 1);
+        assert!(ro.ingest("research_report", "新文档", "600519", "2026-12-31", "不应写入").is_err());
+        assert!(ro
+            .ingest_research(&ResearchReport { symbol: "600519".into(), name: "贵州茅台".into(), report_md: "不应写入".into(), ..Default::default() })
+            .is_err());
+        drop(ro);
+        let ro2 = KnowledgeBase::open_read_only(&path).unwrap();
+        assert_eq!(ro2.stats().unwrap().documents, 1);
+        drop(ro2);
+        assert_eq!(std::fs::read(&path).unwrap(), db_before);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime_before);
+        assert_eq!(dir_entries(&dir), vec!["kb.db".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_open_rejects_unmerged_wal_without_modifying_any_file() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("vernier_kb_active_{}_{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kb.db");
+        let wal = dir.join("kb.db-wal");
+        let shm = dir.join("kb.db-shm");
+
+        let writer = KnowledgeBase::open(&path).unwrap();
+        writer
+            .ingest("research_report", "贵州茅台 活跃库研究", "600519", "2026-12-30", "贵州茅台 2026 年 ROE 保持高位，渠道库存改善。")
+            .unwrap();
+        assert!(wal.exists());
+        assert!(shm.exists());
+        let entries_before = dir_entries(&dir);
+        let db_before = std::fs::read(&path).unwrap();
+        let wal_before = std::fs::read(&wal).unwrap();
+        let shm_before = std::fs::read(&shm).unwrap();
+        let db_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let wal_mtime = std::fs::metadata(&wal).unwrap().modified().unwrap();
+        let shm_mtime = std::fs::metadata(&shm).unwrap().modified().unwrap();
+
+        // 活跃 WAL 库（含已有 -shm）：普通 SQLite 只读打开会改写 -shm 的共享内存索引字节；
+        // 这里必须拒绝打开，并保证 db/wal/shm 内容、时间戳与目录项完全不变。
+        let err = KnowledgeBase::open_read_only(&path).err().unwrap();
+        assert!(err.contains("不可用"));
+        assert!(err.contains("WAL"));
+        assert_eq!(dir_entries(&dir), entries_before);
+        assert_eq!(std::fs::read(&path).unwrap(), db_before);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
+        assert_eq!(std::fs::read(&shm).unwrap(), shm_before);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), db_mtime);
+        assert_eq!(std::fs::metadata(&wal).unwrap().modified().unwrap(), wal_mtime);
+        assert_eq!(std::fs::metadata(&shm).unwrap().modified().unwrap(), shm_mtime);
+
+        // 拒绝只读打开不得影响原有写连接继续写入。
+        writer
+            .ingest("research_report", "宁德时代 活跃库研究", "300750", "2026-12-30", "宁德时代储能出货增长。")
+            .unwrap();
+        assert_eq!(writer.stats().unwrap().documents, 2);
+        drop(writer);
+
+        // 正常关闭合并 WAL 后，同一库恢复可只读查询且仍不写盘。
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+        assert_eq!(dir_entries(&dir), vec!["kb.db".to_string()]);
+        let db_before_ro = std::fs::read(&path).unwrap();
+        let ro = KnowledgeBase::open_read_only(&path).unwrap();
+        assert_eq!(ro.stats().unwrap().documents, 2);
+        assert!(!ro.search("宁德时代 储能", 5).unwrap().is_empty());
+        drop(ro);
+        assert_eq!(std::fs::read(&path).unwrap(), db_before_ro);
+        assert_eq!(dir_entries(&dir), vec!["kb.db".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
