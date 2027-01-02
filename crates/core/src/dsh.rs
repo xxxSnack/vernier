@@ -435,7 +435,332 @@ use winjob::Job;
 struct Launcher {
     program: PathBuf,
     prefix: Vec<OsString>,
+    envs: Vec<(OsString, OsString)>,
     label: String,
+}
+
+fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let clean = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    #[cfg(windows)]
+    {
+        let normalized_sep = clean.replace('/', "\\");
+        let (prefix, rest) = if let Some(r) = normalized_sep.strip_prefix(r"\\") {
+            let mut parts = r.splitn(3, '\\');
+            let server = parts.next().filter(|s| !s.is_empty())?;
+            let share = parts.next().filter(|s| !s.is_empty())?;
+            let tail = parts.next().unwrap_or("");
+            (format!(r"\\{server}\{share}\"), tail)
+        } else {
+            let bytes = normalized_sep.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                (normalized_sep[..3].to_string(), &normalized_sep[3..])
+            } else {
+                return None;
+            }
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in rest.split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                other => stack.push(other),
+            }
+        }
+        let mut out = prefix;
+        for (i, seg) in stack.iter().enumerate() {
+            if i > 0 {
+                out.push('\\');
+            }
+            out.push_str(seg);
+        }
+        Some(PathBuf::from(out))
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::path::Component;
+        let path = Path::new(&clean);
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::RootDir => out.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::Normal(seg) => out.push(seg),
+                Component::Prefix(p) => out.push(p.as_os_str()),
+            }
+        }
+        Some(out)
+    }
+}
+
+fn expand_cmd_dp0(text: &str, bin_dir: &Path) -> String {
+    let clean_dir = strip_windows_verbatim_prefix(bin_dir);
+    let mut prefix = clean_dir.to_string_lossy().to_string();
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    if !prefix.ends_with('\\') && !prefix.ends_with('/') {
+        prefix.push(sep);
+    }
+    // Replace `%~dp0%` before `%~dp0` so a trailing `%` is never left behind.
+    text.replace("%~dp0%", &prefix)
+        .replace("%~dp0", &prefix)
+        .replace("%dp0%", &prefix)
+}
+
+fn split_cmd_tokens(line: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut token = String::new();
+        let mut in_quotes = false;
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if !in_quotes {
+                if c.is_whitespace() {
+                    break;
+                }
+                if matches!(c, '&' | '|' | ';' | '>' | '<' | '`') {
+                    return None;
+                }
+            }
+            if c.is_control() {
+                return None;
+            }
+            token.push(c);
+        }
+        if in_quotes {
+            return None;
+        }
+        if !token.is_empty() {
+            tokens.push(token);
+        }
+    }
+    Some(tokens)
+}
+
+fn is_allowed_wrapper_env_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "ELECTRON_RUN_AS_NODE" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+    )
+}
+
+fn is_allowed_wrapper_flag(flag: &str) -> bool {
+    matches!(flag, "--expose-internals")
+}
+
+fn validate_script_path(path: &Path, has_electron_node: bool) -> Option<PathBuf> {
+    let normalized = normalize_lexical_path(&path.to_string_lossy())?;
+    let ext = normalized
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "js" && ext != "mjs" {
+        return None;
+    }
+    if normalized.is_file() {
+        let abs = fs::canonicalize(&normalized).ok()?;
+        return Some(strip_windows_verbatim_prefix(&abs));
+    }
+    if !has_electron_node {
+        return None;
+    }
+    // Electron loads scripts inside `.asar` archives transparently when ELECTRON_RUN_AS_NODE=1.
+    let mut acc = PathBuf::new();
+    for comp in normalized.components() {
+        acc.push(comp.as_os_str());
+        let name = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".asar") {
+            if acc.is_file() {
+                return Some(normalized);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn format_launcher_label(
+    program: &Path,
+    prefix: &[OsString],
+    envs: &[(OsString, OsString)],
+) -> String {
+    let mut parts = vec![format!("{}", program.display())];
+    for p in prefix {
+        parts.push(format!("{:?}", p));
+    }
+    if !envs.is_empty() {
+        let mut sorted: Vec<String> = envs
+            .iter()
+            .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
+            .collect();
+        sorted.sort();
+        parts.push(format!("[{}]", sorted.join(",")));
+    }
+    parts.join(" ")
+}
+
+fn parse_cmd_set_line(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.len() < 4 || !trimmed[..3].eq_ignore_ascii_case("set") {
+        return None;
+    }
+    let after_set = &trimmed[3..];
+    if !after_set.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = after_set.trim();
+    let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+    let (raw_key, raw_val) = inner.split_once('=')?;
+    let key = raw_key.trim();
+    let val = raw_val.trim();
+    if key.is_empty() || !is_allowed_wrapper_env_key(key) {
+        return None;
+    }
+    if val.contains('%') || val.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    if key.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE") && val != "1" {
+        return None;
+    }
+    Some((key.to_string(), val.to_string()))
+}
+
+fn is_ignorable_cmd_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower == "@echo off"
+        || lower == "echo off"
+        || lower == "setlocal"
+        || lower.starts_with("setlocal ")
+        || lower == "endlocal"
+        || lower == "exit /b %errorlevel%"
+        || lower.starts_with("exit /b ")
+        || lower.starts_with("rem ")
+        || lower == "rem"
+        || lower.starts_with("::")
+}
+
+fn parse_windows_cmd_wrapper(bin_dir: &Path, text: &str) -> Option<Launcher> {
+    let mut envs_map: Vec<(String, String)> = Vec::new();
+    let mut command_line: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if is_ignorable_cmd_line(trimmed) {
+            continue;
+        }
+        if trimmed.len() >= 4
+            && trimmed[..3].eq_ignore_ascii_case("set")
+            && trimmed[3..].starts_with(char::is_whitespace)
+        {
+            if let Some((k, v)) = parse_cmd_set_line(trimmed) {
+                if let Some(existing) = envs_map
+                    .iter_mut()
+                    .find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
+                {
+                    *existing = (k, v);
+                } else {
+                    envs_map.push((k, v));
+                }
+            }
+            continue;
+        }
+        if command_line.is_some() {
+            // Only accept single-invocation wrappers; refuse multi-command scripts.
+            return None;
+        }
+        command_line = Some(trimmed.to_string());
+    }
+
+    let line = command_line?;
+    let expanded = expand_cmd_dp0(&line, bin_dir);
+    let mut tokens = split_cmd_tokens(&expanded)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.last().map(String::as_str) == Some("%*") {
+        tokens.pop();
+    }
+    if tokens.len() < 2 {
+        return None;
+    }
+
+    let exe_token = tokens.remove(0);
+    let exe_norm = normalize_lexical_path(&exe_token)?;
+    if !exe_norm.is_file() {
+        return None;
+    }
+    let exe_abs = strip_windows_verbatim_prefix(&fs::canonicalize(&exe_norm).ok()?);
+
+    let script_token = tokens.pop()?;
+    for flag in &tokens {
+        if !is_allowed_wrapper_flag(flag) {
+            return None;
+        }
+    }
+
+    let has_electron_node = envs_map
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("ELECTRON_RUN_AS_NODE") && v == "1");
+    let script_path = validate_script_path(Path::new(&script_token), has_electron_node)?;
+
+    let mut prefix: Vec<OsString> = tokens.into_iter().map(OsString::from).collect();
+    prefix.push(script_path.into_os_string());
+    let envs: Vec<(OsString, OsString)> = envs_map
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    let label = format_launcher_label(&exe_abs, &prefix, &envs);
+    Some(Launcher {
+        program: exe_abs,
+        prefix,
+        envs,
+        label,
+    })
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -515,20 +840,20 @@ fn find_dsh_bin_js(bin_dir: &Path, cmd_text: Option<&str>) -> Option<PathBuf> {
         let candidate = a.join(&rel);
         if candidate.is_file() {
             if let Ok(abs) = fs::canonicalize(&candidate) {
-                return Some(abs);
+                return Some(strip_windows_verbatim_prefix(&abs));
             }
         }
     }
     if let Some(text) = cmd_text {
-        let prefix = format!("{}{}", bin_dir.display(), std::path::MAIN_SEPARATOR);
-        let normalized = text.replace("%~dp0%", &prefix).replace("%dp0%", &prefix);
+        let normalized = expand_cmd_dp0(text, bin_dir);
         for segment in normalized.split('"') {
             let s = segment.trim();
             if s.ends_with("bin.js") || s.ends_with(".mjs") {
-                let p = Path::new(s);
-                if p.is_file() {
-                    if let Ok(abs) = fs::canonicalize(p) {
-                        return Some(abs);
+                if let Some(p) = normalize_lexical_path(s) {
+                    if p.is_file() {
+                        if let Ok(abs) = fs::canonicalize(&p) {
+                            return Some(strip_windows_verbatim_prefix(&abs));
+                        }
                     }
                 }
             }
@@ -552,12 +877,17 @@ fn resolve_launcher(raw: &str) -> Result<Launcher, String> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if ext == "js" || ext == "mjs" {
-        let abs = fs::canonicalize(&path).unwrap_or(path);
-        let node = find_node(abs.parent().unwrap_or_else(|| Path::new(".")))?;
-        let label = format!("{} {:?}", node.display(), abs);
+        let abs = strip_windows_verbatim_prefix(&fs::canonicalize(&path).unwrap_or(path));
+        let node = strip_windows_verbatim_prefix(
+            &find_node(abs.parent().unwrap_or_else(|| Path::new(".")))?,
+        );
+        let prefix = vec![abs.into_os_string()];
+        let envs = Vec::new();
+        let label = format_launcher_label(&node, &prefix, &envs);
         return Ok(Launcher {
             program: node,
-            prefix: vec![abs.clone().into_os_string()],
+            prefix,
+            envs,
             label,
         });
     }
@@ -570,12 +900,20 @@ fn resolve_launcher(raw: &str) -> Result<Launcher, String> {
         let text = fs::read_to_string(&path)
             .ok()
             .map(|s| s.chars().take(65536).collect::<String>());
+        if let Some(t) = text.as_deref() {
+            if let Some(launcher) = parse_windows_cmd_wrapper(&bin_dir, t) {
+                return Ok(launcher);
+            }
+        }
         if let Some(bin_js) = find_dsh_bin_js(&bin_dir, text.as_deref()) {
-            let node = find_node(&bin_dir)?;
-            let label = format!("{} {:?}", node.display(), bin_js);
+            let node = strip_windows_verbatim_prefix(&find_node(&bin_dir)?);
+            let prefix = vec![bin_js.into_os_string()];
+            let envs = Vec::new();
+            let label = format_launcher_label(&node, &prefix, &envs);
             return Ok(Launcher {
                 program: node,
-                prefix: vec![bin_js.into_os_string()],
+                prefix,
+                envs,
                 label,
             });
         }
@@ -601,6 +939,7 @@ fn resolve_launcher(raw: &str) -> Result<Launcher, String> {
     Ok(Launcher {
         program: path,
         prefix: Vec::new(),
+        envs: Vec::new(),
         label,
     })
 }
@@ -685,20 +1024,26 @@ fn build_overlay(
         }
     }
 
-    // Web profile patch is never passed raw: extract only managed LLM provider rows into our
-    // private workspace so provider/model discovery still works without web tools/UI/sandbox.
-    let web_patch = real_home
-        .join("profiles")
-        .join("web")
-        .join("cordis.patch.yml");
-    if web_patch.is_file() {
-        if let Ok(text) = fs::read_to_string(&web_patch) {
-            let filtered = extract_managed_provider_patch(&text);
-            if !filtered.trim().is_empty() {
-                let filtered_path = workspace.root.join("managed-providers.patch.yml");
-                fs::write(&filtered_path, filtered)
-                    .map_err(|e| format!("写入托管 provider patch 失败: {e}"))?;
-                original_patches.push(filtered_path);
+    // Web / desktop profile patches are never passed raw: extract only managed LLM provider rows
+    // into our private workspace so provider/model discovery still works for both npm CLI (web)
+    // and DeepSeek Harness Desktop (desktop) without pulling in UI/tools/sandbox plugins.
+    for (profile_name, out_file) in [
+        ("web", "managed-providers-web.patch.yml"),
+        ("desktop", "managed-providers-desktop.patch.yml"),
+    ] {
+        let profile_patch = real_home
+            .join("profiles")
+            .join(profile_name)
+            .join("cordis.patch.yml");
+        if profile_patch.is_file() {
+            if let Ok(text) = fs::read_to_string(&profile_patch) {
+                let filtered = extract_managed_provider_patch(&text);
+                if !filtered.trim().is_empty() {
+                    let filtered_path = workspace.root.join(out_file);
+                    fs::write(&filtered_path, filtered)
+                        .map_err(|e| format!("写入托管 provider patch 失败: {e}"))?;
+                    original_patches.push(filtered_path);
+                }
             }
         }
     }
@@ -955,8 +1300,12 @@ impl Client {
         }
         cmd.arg("--patch")
             .arg(&overlay)
-            .current_dir(&cwd)
-            .env("DSH_HOME", &workspace.home)
+            .current_dir(&cwd);
+        // Apply allowlisted wrapper envs BEFORE enforced isolation vars so DSH_HOME can never be overridden.
+        for (k, v) in &launcher.envs {
+            cmd.env(k, v);
+        }
+        cmd.env("DSH_HOME", &workspace.home)
             .env("DSH_TELEMETRY_DISABLED", "1")
             .env_remove("DSH_SESSION_ID")
             .stdin(Stdio::piped())
@@ -1830,4 +2179,260 @@ fn close_all_cached() -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vernier-dsh-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                fresh_uuid()
+            ));
+            fs::create_dir_all(&dir).expect("create test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_cases() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\D:\dsh\DeepSeek Harness.exe")),
+            PathBuf::from(r"D:\dsh\DeepSeek Harness.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\dsh.exe")),
+            PathBuf::from(r"\\server\share\dsh.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"D:\dsh\dsh.exe")),
+            PathBuf::from(r"D:\dsh\dsh.exe")
+        );
+    }
+
+    #[test]
+    fn expand_cmd_dp0_order_and_variants() {
+        let bin_dir = Path::new(r"\\?\D:\dsh\resources\runtime\cli\bin");
+        let input = r#""%~dp0%a.js" "%~dp0b.js" "%dp0%c.js""#;
+        let out = expand_cmd_dp0(input, bin_dir);
+        assert_eq!(
+            out,
+            r#""D:\dsh\resources\runtime\cli\bin\a.js" "D:\dsh\resources\runtime\cli\bin\b.js" "D:\dsh\resources\runtime\cli\bin\c.js""#
+        );
+        assert!(!out.contains('%'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_windows_cmd_wrapper_desktop_electron_asar() {
+        let root = TestDir::new("electron");
+        let exe = root.0.join("DeepSeek Harness.exe");
+        let asar = root.0.join("resources").join("app.asar");
+        let bin_dir = root.0.join("resources").join("runtime").join("cli").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(&exe, b"stub").unwrap();
+        fs::write(&asar, b"asar").unwrap();
+
+        let cmd = concat!(
+            "@echo off\r\n",
+            "setlocal DisableDelayedExpansion\r\n",
+            "set \"HTTP_PROXY=http://127.0.0.1:7890\"\n",
+            "set \"HTTPS_PROXY=http://127.0.0.1:7890\"\n",
+            "set \"ALL_PROXY=http://127.0.0.1:7890\"\n",
+            "set \"NO_PROXY=localhost,127.0.0.1,::1,opencode.ai,.opencode.ai\"\r\n",
+            "set \"ELECTRON_RUN_AS_NODE=1\"\r\n",
+            "\"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe\" --expose-internals \"%~dp0..\\..\\..\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js\" %*\r\n",
+            "exit /b %errorlevel%\r\n"
+        );
+
+        let launcher = parse_windows_cmd_wrapper(&bin_dir, cmd).expect("should parse desktop cmd");
+        assert_eq!(launcher.program, strip_windows_verbatim_prefix(&fs::canonicalize(&exe).unwrap()));
+        assert!(!launcher.program.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(launcher.prefix.len(), 2);
+        assert_eq!(launcher.prefix[0], OsString::from("--expose-internals"));
+        let script = launcher.prefix[1].to_string_lossy();
+        assert!(!script.starts_with(r"\\?\"));
+        assert!(script.ends_with(r"resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\cli.js"));
+
+        let env_pairs: HashMap<String, String> = launcher
+            .envs
+            .iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(env_pairs.get("ELECTRON_RUN_AS_NODE").map(String::as_str), Some("1"));
+        assert_eq!(env_pairs.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert_eq!(env_pairs.get("HTTPS_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert_eq!(env_pairs.get("ALL_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert!(env_pairs.contains_key("NO_PROXY"));
+        assert!(launcher.label.contains("ELECTRON_RUN_AS_NODE=1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_windows_cmd_wrapper_rejects_missing_electron_env_for_asar() {
+        let root = TestDir::new("no-electron-env");
+        let exe = root.0.join("DeepSeek Harness.exe");
+        let asar = root.0.join("resources").join("app.asar");
+        let bin_dir = root.0.join("resources").join("runtime").join("cli").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(&exe, b"stub").unwrap();
+        fs::write(&asar, b"asar").unwrap();
+
+        let cmd = "\"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe\" --expose-internals \"%~dp0..\\..\\..\\app.asar\\dsh\\cli.js\" %*\r\n";
+        assert!(parse_windows_cmd_wrapper(&bin_dir, cmd).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_windows_cmd_wrapper_rejects_missing_asar() {
+        let root = TestDir::new("missing-asar");
+        let exe = root.0.join("DeepSeek Harness.exe");
+        let bin_dir = root.0.join("resources").join("runtime").join("cli").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(&exe, b"stub").unwrap();
+
+        let cmd = "set \"ELECTRON_RUN_AS_NODE=1\"\r\n\"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe\" --expose-internals \"%~dp0..\\..\\..\\app.asar\\dsh\\cli.js\" %*\r\n";
+        assert!(parse_windows_cmd_wrapper(&bin_dir, cmd).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_windows_cmd_wrapper_rejects_unsafe_tokens_and_flags() {
+        let root = TestDir::new("unsafe");
+        let exe = root.0.join("node.exe");
+        let script = root.0.join("bin.js");
+        fs::write(&exe, b"stub").unwrap();
+        fs::write(&script, b"// stub").unwrap();
+
+        let injected = "\"%~dp0node.exe\" \"%~dp0bin.js\" %* & calc.exe\r\n";
+        assert!(parse_windows_cmd_wrapper(&root.0, injected).is_none());
+
+        let piped = "\"%~dp0node.exe\" \"%~dp0bin.js\" | more\r\n";
+        assert!(parse_windows_cmd_wrapper(&root.0, piped).is_none());
+
+        let bad_flag = "\"%~dp0node.exe\" --eval \"%~dp0bin.js\" %*\r\n";
+        assert!(parse_windows_cmd_wrapper(&root.0, bad_flag).is_none());
+
+        let multi_cmd = "\"%~dp0node.exe\" \"%~dp0bin.js\"\r\nwhoami\r\n";
+        assert!(parse_windows_cmd_wrapper(&root.0, multi_cmd).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parse_windows_cmd_wrapper_ignores_non_allowlisted_envs() {
+        let root = TestDir::new("env-allowlist");
+        let exe = root.0.join("node.exe");
+        let script = root.0.join("bin.js");
+        fs::write(&exe, b"stub").unwrap();
+        fs::write(&script, b"// stub").unwrap();
+
+        let cmd = concat!(
+            "@echo off\r\n",
+            "set \"DSH_HOME=C:\\evil\"\r\n",
+            "set \"NODE_OPTIONS=--inspect\"\r\n",
+            "set \"PATH=C:\\evil\"\r\n",
+            "set \"HTTP_PROXY=http://127.0.0.1:7890\"\r\n",
+            "\"%~dp0node.exe\" \"%~dp0bin.js\" %*\r\n"
+        );
+        let launcher = parse_windows_cmd_wrapper(&root.0, cmd).expect("should parse");
+        assert_eq!(launcher.envs.len(), 1);
+        assert_eq!(launcher.envs[0].0, OsString::from("HTTP_PROXY"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn find_dsh_bin_js_supports_npm_shim_dp0_variants() {
+        let root = TestDir::new("npm-shim");
+        let bin_js = root
+            .0
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js");
+        fs::create_dir_all(bin_js.parent().unwrap()).unwrap();
+        fs::write(&bin_js, b"// bin").unwrap();
+
+        let shim_a = "\"%dp0%\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js\" %*";
+        let shim_b = "\"%~dp0%node_modules\\@deepseek-ai\\dsh\\lib\\bin.js\" %*";
+        let shim_c = "\"%~dp0node_modules\\@deepseek-ai\\dsh\\lib\\bin.js\" %*";
+        let expected = strip_windows_verbatim_prefix(&fs::canonicalize(&bin_js).unwrap());
+        assert_eq!(find_dsh_bin_js(&root.0, Some(shim_a)), Some(expected.clone()));
+        assert_eq!(find_dsh_bin_js(&root.0, Some(shim_b)), Some(expected.clone()));
+        assert_eq!(find_dsh_bin_js(&root.0, Some(shim_c)), Some(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_launcher_rejects_unparseable_cmd_without_cmd_fallback() {
+        let root = TestDir::new("reject-cmd");
+        let cmd_path = root.0.join("dsh.cmd");
+        fs::write(&cmd_path, "@echo off\r\necho hello\r\n").unwrap();
+        let err = resolve_launcher(&cmd_path.to_string_lossy()).unwrap_err();
+        assert!(err.contains("无法将批处理启动器安全解析为 node + bin.js"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_launcher_accepts_installed_desktop_dsh_if_present() {
+        let installed = Path::new(r"D:\dsh\resources\runtime\cli\bin\dsh.cmd");
+        if !installed.is_file() {
+            return;
+        }
+        let launcher = resolve_launcher(&installed.to_string_lossy())
+            .expect("installed desktop dsh.cmd should resolve without cmd.exe");
+        assert!(launcher.program.is_file());
+        assert!(launcher
+            .program
+            .to_string_lossy()
+            .ends_with("DeepSeek Harness.exe"));
+        assert!(launcher
+            .envs
+            .iter()
+            .any(|(k, v)| k == "ELECTRON_RUN_AS_NODE" && v == "1"));
+        assert!(launcher
+            .prefix
+            .iter()
+            .any(|a| a == "--expose-internals"));
+    }
+
+    #[test]
+    fn extract_managed_provider_patch_keeps_only_llm_pi_ai_from_desktop_patch() {
+        let patch = concat!(
+            "- id: ui-chat\n",
+            "  name: \"@deepseek-ai/dsh-client-ui-chat\"\n",
+            "  config:\n",
+            "    transcriptView: detailed\n",
+            "- id: llm-pi-ai\n",
+            "  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n",
+            "  config:\n",
+            "    providers:\n",
+            "      opencode-go:\n",
+            "        apiKeyEnv: OPENCODE_GO_API_KEY\n",
+            "      open-design:\n",
+            "        apiKeyEnv: OPEN_DESIGN_API_KEY\n",
+            "- id: dsh-ops-shell\n",
+            "  name: dsh-ops/shell\n",
+            "  config:\n",
+            "    publishBashTool: true\n"
+        );
+        let extracted = extract_managed_provider_patch(patch);
+        assert!(extracted.contains("id: llm-pi-ai"));
+        assert!(extracted.contains("opencode-go:"));
+        assert!(extracted.contains("open-design:"));
+        assert!(!extracted.contains("ui-chat"));
+        assert!(!extracted.contains("dsh-ops-shell"));
+    }
 }
