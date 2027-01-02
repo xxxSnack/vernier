@@ -63,6 +63,18 @@ function sameTools(actual, expected) {
   return true
 }
 
+function normalizeExpectedModel(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) return null
+  const out = { provider, model }
+  if (typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim()) {
+    out.reasoningEffort = raw.reasoningEffort.trim()
+  }
+  return out
+}
+
 function sameModel(actual, expected) {
   if (!actual || !expected) return false
   if (String(actual.provider || '') !== String(expected.provider || '')) return false
@@ -153,6 +165,7 @@ export function apply(ctx, config = {}) {
   const mode = config.mode === 'team' ? 'team' : 'chat'
   const cwd = typeof config.cwd === 'string' && config.cwd ? config.cwd : process.cwd()
   const rawTeamRoles = Array.isArray(config.roles) ? config.roles : []
+  const expectedRootModel = normalizeExpectedModel(config.expectedModel)
   const verifySpecs = new Map()
   const ambiguousPresets = new Set()
   for (const raw of Array.isArray(config.roleSpecs) ? config.roleSpecs : []) {
@@ -194,19 +207,31 @@ export function apply(ctx, config = {}) {
     }
     if (!sid) return
     if (rootSessionId && sid === rootSessionId) {
+      let names
       try {
-        const names = toolNames(ctx, agent)
-        if (names === null) {
-          emit('vernier/agent', { sessionId: sid, error: 'tools-unavailable' })
-          return
-        }
-        const model = modelOf(agent)
-        const payload = { sessionId: sid, tools: names }
-        if (model && model.provider && model.model) payload.model = model
-        emit('vernier/agent', payload)
+        names = toolNames(ctx, agent)
       } catch {
-        // Root verification failures are enforced by Rust before any prompt.
+        emit('vernier/agent', { sessionId: sid, error: 'tools-unavailable' })
+        throw new Error('主控工具不可用')
       }
+      if (names === null) {
+        emit('vernier/agent', { sessionId: sid, error: 'tools-unavailable' })
+        throw new Error('主控工具不可用')
+      }
+      if (!expectedRootModel) {
+        emit('vernier/agent', { sessionId: sid, error: 'model-expected-missing' })
+        throw new Error('主控预期模型缺失')
+      }
+      const model = modelOf(agent)
+      if (!model || !model.provider || !model.model) {
+        emit('vernier/agent', { sessionId: sid, error: 'model-unavailable' })
+        throw new Error('主控模型不可用')
+      }
+      if (!sameModel(model, expectedRootModel)) {
+        emit('vernier/agent', { sessionId: sid, error: 'model-mismatch', model })
+        throw new Error('主控模型隔离校验失败')
+      }
+      emit('vernier/agent', { sessionId: sid, tools: names, model })
       return
     }
     if (stopRequested() || cancelled.has(sid)) {

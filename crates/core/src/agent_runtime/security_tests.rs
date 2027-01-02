@@ -239,6 +239,7 @@ process.stdin.on('data', () => process.exit(0))
         workspace,
         &dsh_home,
         &tmp.path(),
+        &[],
         &overlay,
         &tokens,
     )
@@ -429,6 +430,41 @@ fn skill_is_readonly_independent_role_mount_without_expanding_tool_permissions()
         .pointer("/config/roleSpecs")
         .and_then(Value::as_array)
         .unwrap();
+    assert_eq!(
+        bridge
+            .pointer("/config/expectedModel/provider")
+            .and_then(Value::as_str),
+        Some(root.model.provider.as_str())
+    );
+    assert_eq!(
+        bridge
+            .pointer("/config/expectedModel/model")
+            .and_then(Value::as_str),
+        Some(root.model.model.as_str())
+    );
+    let default_model = rows
+        .iter()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some("agent-default-model"))
+        .expect("agent-default-model missing in overlay");
+    assert_eq!(
+        default_model
+            .pointer("/config/provider")
+            .and_then(Value::as_str),
+        Some(root.model.provider.as_str())
+    );
+    assert_eq!(
+        default_model
+            .pointer("/config/model")
+            .and_then(Value::as_str),
+        Some(root.model.model.as_str())
+    );
+    for disabled_id in ["web", "web-search-deepseek", "web-deepseek-api", "llm-deepseek"] {
+        let row = rows
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(disabled_id))
+            .unwrap_or_else(|| panic!("missing disabled row {disabled_id}"));
+        assert_eq!(row.get("disabled").and_then(Value::as_bool), Some(true));
+    }
     assert_eq!(specs.len(), 1);
     assert_eq!(
         specs[0].get("presetId").and_then(Value::as_str),
@@ -560,6 +596,7 @@ apply(ctx, {
   sessionId: 'root-1',
   cwd: rootDir,
   mode: 'chat',
+  expectedModel: { provider: 'deepseek-account', model: 'deepseek-flash' },
   roleSpecs: [roleMarket, roleHelper],
 })
 
@@ -574,6 +611,47 @@ const rootEvent = evs.find((e) => e.method === 'vernier/agent' && e.params.sessi
 assert(rootEvent, 'root verification event missing')
 assert.deepEqual(rootEvent.params.tools, ['mcp__vernier__quote', 'subagent_market'])
 assert.equal(rootEvent.params.model.provider, 'deepseek-account')
+clearEvents()
+
+// 根代理缺失模型或模型不匹配均必须在创建期（提示前） fail-closed 拒绝。
+const rootNullModel = makeAgent('root-1', { id: 'root-1' }, null)
+toolsByAgent.set('root-1', rootTools)
+await assert.rejects(() => fireCreated(rootNullModel), /主控模型不可用/)
+assert(events().some((e) => e.method === 'vernier/agent' && e.params.sessionId === 'root-1' && e.params.error === 'model-unavailable'))
+clearEvents()
+
+const rootBadModel = makeAgent('root-1', { id: 'root-1' }, modelPro)
+toolsByAgent.set('root-1', rootTools)
+await assert.rejects(() => fireCreated(rootBadModel), /主控模型隔离校验失败/)
+assert(events().some((e) => e.method === 'vernier/agent' && e.params.sessionId === 'root-1' && e.params.error === 'model-mismatch'))
+clearEvents()
+
+// 恢复合法根代理供后续子代理测试。
+registerAgent(rootAgent, rootTools)
+clearEvents()
+
+// 未提供 expectedModel 配置时根代理也必须 fail-closed 拒绝。
+const noExpectedHandlers = []
+const noExpectedCtx = {
+  on(event, fn) { if (event === 'agent/created') noExpectedHandlers.push(fn) },
+  get() { return undefined },
+  effect() {},
+  agents: ctx.agents,
+  tools: ctx.tools,
+}
+apply(noExpectedCtx, {
+  controlDir,
+  sessionId: 'root-no-exp',
+  cwd: rootDir,
+  mode: 'chat',
+  roleSpecs: [],
+})
+const rootNoExp = makeAgent('root-no-exp', { id: 'root-no-exp' }, modelFlash)
+registerAgent(rootNoExp, rootTools)
+await assert.rejects(() => noExpectedHandlers[0]({ agent: rootNoExp }), /主控预期模型缺失/)
+assert(events().some((e) => e.method === 'vernier/agent' && e.params.sessionId === 'root-no-exp' && e.params.error === 'model-expected-missing'))
+agents.delete('root-no-exp')
+toolsByAgent.delete('root-no-exp')
 clearEvents()
 
 // 子代理可以独立挂载只读技能（父级没有 skill），且技能不扩大 MCP/FS 权限。

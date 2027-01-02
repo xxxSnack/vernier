@@ -260,7 +260,8 @@ fn route(req: &Request, svc: &Arc<MarketService>, store: &Arc<Store>) -> (u16, V
         ("POST", "/api/v1/ai/stock_comment") | ("GET", "/api/v1/ai/stock_comment") => ("ai_stock_comment", 200),
         ("POST", "/api/v1/ai/review_comment") | ("GET", "/api/v1/ai/review_comment") => ("ai_review_comment", 200),
         ("POST", "/api/v1/ai/portfolio_comment") | ("GET", "/api/v1/ai/portfolio_comment") => ("ai_portfolio_comment", 200),
-        ("GET", "/api/v1/ai/status") | ("POST", "/api/v1/ai/test") => ("ai_test", 200),
+        ("GET", "/api/v1/ai/status") => ("ai_status", 200),
+        ("POST", "/api/v1/ai/test") => ("ai_test", 200),
         _ => return (404, json!({"error": "not found", "path": req.path})),
     };
     let a = args();
@@ -678,6 +679,18 @@ pub fn dispatch_tool(name: &str, args: &Value, svc: &Arc<MarketService>, store: 
             let ledger = store.ledger(settings.initial_cash);
             Ok(json!({"comment": crate::ai::portfolio_comment(svc, &settings, &ledger)?}))
         }
+        "ai_status" => {
+            let llm_cfg = settings.llm_with_proxy();
+            Ok(json!({
+                "ready": llm_cfg.is_ready(),
+                "enabled": llm_cfg.enabled,
+                "model": llm_cfg.model_label(),
+                "mode": llm_cfg.mode.as_str(),
+                "dsh_agent_enabled": settings.dsh_agent_enabled,
+                "dsh_agent_ready": settings.agent_dsh().is_selection_valid(),
+                "dsh_agent_model": settings.agent_dsh().selection_label(),
+            }))
+        }
         "ai_test" => {
             let llm_cfg = settings.llm_with_proxy();
             let ready = llm_cfg.is_ready();
@@ -742,4 +755,89 @@ fn respond_json(mut stream: TcpStream, status: u16, value: &Value) -> std::io::R
     stream.write_all(&body)?;
     let _ = stream.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::llm::{DshModel, LlmMode};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static API_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_store(tag: &str, settings: &Settings) -> (PathBuf, Arc<Store>, Arc<MarketService>) {
+        let seq = API_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vernier-api-test-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::new(&dir));
+        store.save_settings(settings);
+        let svc = Arc::new(MarketService::new(None, &dir));
+        (dir, store, svc)
+    }
+
+    #[test]
+    fn get_ai_status_is_read_only_and_never_triggers_llm_request() {
+        // 1) Api mode with a listener on a dead loopback port that would fail any HTTP request
+        let mut api_settings = Settings::default();
+        api_settings.llm.mode = LlmMode::Api;
+        api_settings.llm.base_url = "http://127.0.0.1:1".into();
+        api_settings.llm.api_key = "fake-not-used-key".into();
+        api_settings.llm.model = "deepseek-flash".into();
+        api_settings.llm.max_retries = 0;
+        let (dir1, store1, svc1) = temp_store("status-api", &api_settings);
+        let req = Request {
+            method: "GET".into(),
+            path: "/api/v1/ai/status".into(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let (status, body) = route(&req, &svc1, &store1);
+        assert_eq!(status, 200);
+        assert_eq!(body.get("ready").and_then(Value::as_bool), Some(true));
+        assert_eq!(body.get("mode").and_then(Value::as_str), Some("api"));
+        assert_eq!(body.get("model").and_then(Value::as_str), Some("deepseek-flash"));
+        assert_eq!(body.get("dsh_agent_enabled").and_then(Value::as_bool), Some(false));
+        assert!(body.get("result").is_none(), "ai/status must not run test_llm");
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // 2) Dsh mode with independent agent model configured
+        let mut dsh_settings = Settings::default();
+        dsh_settings.llm.mode = LlmMode::Dsh;
+        dsh_settings.llm.dsh.provider = "opencode-go".into();
+        dsh_settings.llm.dsh.model = "deepseek-v4.1-flash".into();
+        dsh_settings
+            .llm
+            .dsh
+            .models
+            .push(DshModel::new("opencode-go", "deepseek-v4.1-flash", vec![]));
+        dsh_settings
+            .llm
+            .dsh
+            .allowed
+            .insert("opencode-go/deepseek-v4.1-flash".into(), true);
+        dsh_settings.dsh_agent_enabled = true;
+        let (dir2, store2, svc2) = temp_store("status-dsh", &dsh_settings);
+        let (status2, body2) = route(&req, &svc2, &store2);
+        assert_eq!(status2, 200);
+        assert_eq!(body2.get("ready").and_then(Value::as_bool), Some(true));
+        assert_eq!(body2.get("mode").and_then(Value::as_str), Some("dsh"));
+        assert_eq!(
+            body2.get("model").and_then(Value::as_str),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        assert_eq!(body2.get("dsh_agent_enabled").and_then(Value::as_bool), Some(true));
+        assert_eq!(body2.get("dsh_agent_ready").and_then(Value::as_bool), Some(true));
+        assert_eq!(
+            body2.get("dsh_agent_model").and_then(Value::as_str),
+            Some("opencode-go/deepseek-v4.1-flash")
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
 }

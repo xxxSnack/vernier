@@ -17,7 +17,7 @@
 
 use crate::llm::{ChatMessage, DshConfig, DshModel};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -184,7 +184,374 @@ pub(crate) fn set_private_dir_mode(_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn strip_yaml_quotes(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn yaml_indent(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+fn parse_yaml_mapping_key(line: &str) -> Option<(usize, String, String)> {
+    let indent = yaml_indent(line);
+    let trimmed = line[indent..].trim_end();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("- ") || trimmed == "-" {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut colon_idx: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b':' {
+            let next_ok = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
+            if next_ok {
+                colon_idx = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let idx = colon_idx?;
+    let raw_key = trimmed[..idx].trim();
+    if raw_key.is_empty() {
+        return None;
+    }
+    let key = strip_yaml_quotes(raw_key).to_string();
+    let rest = trimmed[idx + 1..].trim().to_string();
+    Some((indent, key, rest))
+}
+
+fn split_patch_chunks(patch_text: &str) -> Vec<Vec<&str>> {
+    let mut chunks: Vec<Vec<&str>> = Vec::new();
+    for line in patch_text.lines() {
+        if line.starts_with("- ") {
+            chunks.push(Vec::new());
+        }
+        if let Some(last) = chunks.last_mut() {
+            last.push(line);
+        }
+    }
+    chunks
+}
+
+fn chunk_id_of(chunk: &[&str]) -> Option<String> {
+    if let Some(rest) = chunk.first().and_then(|l| l.strip_prefix("- id:")) {
+        return Some(strip_yaml_quotes(rest).to_string());
+    }
+    for l in chunk.iter().skip(1) {
+        if let Some((indent, key, val)) = parse_yaml_mapping_key(l) {
+            if indent == 2 && key == "id" {
+                return Some(strip_yaml_quotes(&val).to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_llm_pi_ai_chunk(chunk: &[&str]) -> bool {
+    let Some(id) = chunk_id_of(chunk) else {
+        return false;
+    };
+    (id == "llm-pi-ai" || id.starts_with("llm-pi-ai-"))
+        && chunk
+            .iter()
+            .any(|l| parse_yaml_mapping_key(l).is_some_and(|(_, k, _)| k == "providers"))
+}
+
+fn strip_inline_yaml_comment(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        return strip_yaml_quotes(trimmed);
+    }
+    match trimmed.find(" #") {
+        Some(idx) => trimmed[..idx].trim(),
+        None => trimmed,
+    }
+}
+
+pub(crate) fn collect_provider_env_keys(patch_text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for chunk in split_patch_chunks(patch_text) {
+        if !is_llm_pi_ai_chunk(&chunk) {
+            continue;
+        }
+        let mut providers_indent: Option<usize> = None;
+        let mut provider_key_indent: Option<usize> = None;
+        let mut current_provider: Option<String> = None;
+        for line in chunk {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = yaml_indent(line);
+            if let Some(p_ind) = providers_indent {
+                if indent <= p_ind {
+                    providers_indent = None;
+                    provider_key_indent = None;
+                    current_provider = None;
+                }
+            }
+            if providers_indent.is_none() {
+                if let Some((ind, key, _)) = parse_yaml_mapping_key(line) {
+                    if key == "providers" {
+                        providers_indent = Some(ind);
+                    }
+                }
+                continue;
+            }
+            let p_ind = providers_indent.unwrap();
+            if provider_key_indent.is_none() && indent > p_ind {
+                provider_key_indent = Some(indent);
+            }
+            if Some(indent) == provider_key_indent {
+                if let Some((_, key, _)) = parse_yaml_mapping_key(line) {
+                    current_provider = Some(key);
+                }
+                continue;
+            }
+            if let (Some(prov), Some(pk_ind)) = (&current_provider, provider_key_indent) {
+                if indent > pk_ind {
+                    if let Some((_, key, val)) = parse_yaml_mapping_key(line) {
+                        if key == "apiKeyEnv" {
+                            let env_name = strip_inline_yaml_comment(&val).trim();
+                            if !env_name.is_empty() {
+                                map.entry(prov.clone())
+                                    .or_default()
+                                    .insert(env_name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+pub(crate) fn collect_all_provider_env_keys(
+    real_home: &Path,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut merged: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let paths = [
+        real_home.join("cordis.patch.yml"),
+        real_home
+            .join("profiles")
+            .join(SDK_PROFILE)
+            .join("cordis.patch.yml"),
+        real_home.join("profiles").join("web").join("cordis.patch.yml"),
+        real_home
+            .join("profiles")
+            .join("desktop")
+            .join("cordis.patch.yml"),
+    ];
+    for p in paths {
+        if !p.is_file() {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&p) {
+            for (prov, envs) in collect_provider_env_keys(&text) {
+                merged.entry(prov).or_default().extend(envs);
+            }
+        }
+    }
+    merged
+}
+
+fn credential_record_allowed(key: &str, allowed_providers: &HashSet<String>) -> bool {
+    let k = key.trim();
+    if k.is_empty() {
+        return false;
+    }
+    for raw_p in allowed_providers {
+        let p = raw_p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "deepseek-account" || p == "deepseek-account-platform" {
+            if k == "deepseek-account-platform" || k.starts_with("deepseek-account-platform/") {
+                return true;
+            }
+        }
+        if p == "openai-codex" || p == "codex-subscription" {
+            if k == "codex-subscription" || k.starts_with("codex-subscription/") {
+                return true;
+            }
+        }
+        if k == p || k.starts_with(&format!("{p}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn credential_ref_allowed(
+    key: &str,
+    allowed_providers: &HashSet<String>,
+    provider_env_keys: &BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let k = key.trim();
+    if k.is_empty() {
+        return false;
+    }
+    for raw_p in allowed_providers {
+        let p = raw_p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if provider_env_keys
+            .get(p)
+            .is_some_and(|envs| envs.contains(k))
+        {
+            return true;
+        }
+        match p {
+            "opencode-go" if k == "OPENCODE_GO_API_KEY" => return true,
+            "open-design" if k == "OPEN_DESIGN_API_KEY" => return true,
+            "openai-codex" | "codex-subscription" if k == "OPENAI_CODEX_SUBSCRIPTION_OAUTH" => {
+                return true
+            }
+            "deepseek-official" | "deepseek-api" if k == "DEEPSEEK_API_KEY" => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(crate) fn filter_credentials_yaml(
+    text: &str,
+    allowed_providers: &HashSet<String>,
+    provider_env_keys: &BTreeMap<String, BTreeSet<String>>,
+) -> String {
+    let mut version_line: Option<String> = None;
+    let mut kept_records: Vec<String> = Vec::new();
+    let mut kept_refs: Vec<String> = Vec::new();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Records,
+        Refs,
+        Other,
+    }
+
+    let mut section = Section::None;
+    let mut entry_indent: Option<usize> = None;
+    let mut keep_entry = false;
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = yaml_indent(raw_line);
+        if indent == 0 {
+            entry_indent = None;
+            keep_entry = false;
+            if let Some((_, key, rest)) = parse_yaml_mapping_key(raw_line) {
+                match key.as_str() {
+                    "version" => {
+                        let v = if rest.is_empty() { "1" } else { rest.as_str() };
+                        version_line = Some(format!("version: {v}"));
+                        section = Section::None;
+                    }
+                    "records" => {
+                        section = Section::Records;
+                    }
+                    "refs" => {
+                        section = Section::Refs;
+                    }
+                    _ => {
+                        section = Section::Other;
+                    }
+                }
+            } else {
+                section = Section::Other;
+            }
+            continue;
+        }
+
+        if section != Section::Records && section != Section::Refs {
+            continue;
+        }
+
+        if entry_indent.is_none() || indent <= entry_indent.unwrap() {
+            if let Some((_, key, _)) = parse_yaml_mapping_key(raw_line) {
+                entry_indent = Some(indent);
+                keep_entry = match section {
+                    Section::Records => credential_record_allowed(&key, allowed_providers),
+                    Section::Refs => {
+                        credential_ref_allowed(&key, allowed_providers, provider_env_keys)
+                    }
+                    _ => false,
+                };
+            } else {
+                keep_entry = false;
+            }
+        }
+
+        if keep_entry {
+            match section {
+                Section::Records => kept_records.push(raw_line.to_string()),
+                Section::Refs => kept_refs.push(raw_line.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(version_line.as_deref().unwrap_or("version: 1"));
+    out.push('\n');
+    if kept_records.is_empty() {
+        out.push_str("records: {}\n");
+    } else {
+        out.push_str("records:\n");
+        for l in kept_records {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    if kept_refs.is_empty() {
+        out.push_str("refs: {}\n");
+    } else {
+        out.push_str("refs:\n");
+        for l in kept_refs {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[allow(dead_code)]
 pub(crate) fn snapshot_credentials(workspace: &TempWorkspace, real_home: &Path) -> Result<PathBuf, String> {
+    snapshot_credentials_for(workspace, real_home, None, &BTreeMap::new())
+}
+
+pub(crate) fn snapshot_credentials_for(
+    workspace: &TempWorkspace,
+    real_home: &Path,
+    allowed_providers: Option<&HashSet<String>>,
+    provider_env_keys: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<PathBuf, String> {
     let source = real_home.join(".credentials.yaml");
     let dest = workspace.root.join("credentials.yaml");
     match fs::symlink_metadata(&source) {
@@ -199,10 +566,18 @@ pub(crate) fn snapshot_credentials(workspace: &TempWorkspace, real_home: &Path) 
             let mut out = opts
                 .open(&dest)
                 .map_err(|e| format!("创建私有凭据快照失败: {e}"))?;
-            let mut input = fs::File::open(&source)
-                .map_err(|e| format!("打开源凭据文件失败: {e}"))?;
-            std::io::copy(&mut input, &mut out)
-                .map_err(|e| format!("复制私有凭据快照失败: {e}"))?;
+            if let Some(allowed) = allowed_providers {
+                let raw = fs::read_to_string(&source)
+                    .map_err(|e| format!("读取源凭据文件失败: {e}"))?;
+                let filtered = filter_credentials_yaml(&raw, allowed, provider_env_keys);
+                out.write_all(filtered.as_bytes())
+                    .map_err(|e| format!("写入私有凭据快照失败: {e}"))?;
+            } else {
+                let mut input = fs::File::open(&source)
+                    .map_err(|e| format!("打开源凭据文件失败: {e}"))?;
+                std::io::copy(&mut input, &mut out)
+                    .map_err(|e| format!("复制私有凭据快照失败: {e}"))?;
+            }
             out.flush()
                 .map_err(|e| format!("写入私有凭据快照失败: {e}"))?;
             #[cfg(unix)]
@@ -969,38 +1344,98 @@ pub(crate) fn path_str(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// 从 web 配置补丁中仅提取 LLM provider 配置行（如 llm-pi-ai 托管的 open-design / opencode-go），
-/// 绝不把 web 的 UI、shell/file 工具或 sandbox-policy 等插件带入 SDK profile。
+/// 从配置补丁中仅提取 LLM provider 配置行（如 llm-pi-ai 托管的 open-design / opencode-go），
+/// 绝不把 UI、shell/file 工具或 sandbox-policy 等插件带入 SDK profile。
+/// `allowed_providers` 为 `Some` 时进一步按本次运行所需的 provider 集合白名单过滤。
 fn extract_managed_provider_patch(web_patch_text: &str) -> String {
-    let mut chunks: Vec<Vec<&str>> = Vec::new();
-    for line in web_patch_text.lines() {
-        if line.starts_with("- ") {
-            chunks.push(Vec::new());
-        }
-        if let Some(last) = chunks.last_mut() {
-            last.push(line);
-        }
-    }
+    extract_managed_provider_patch_for(web_patch_text, None)
+}
+
+pub(crate) fn extract_managed_provider_patch_for(
+    patch_text: &str,
+    allowed_providers: Option<&HashSet<String>>,
+) -> String {
     let mut out = String::new();
-    for chunk in chunks {
-        let body = chunk.join("\n");
-        let mut chunk_id: Option<String> = None;
-        if let Some(rest) = body.lines().next().and_then(|l| l.strip_prefix("- id:")) {
-            chunk_id = Some(rest.trim().trim_matches(['"', '\'']).to_string());
-        } else {
-            for l in body.lines().skip(1) {
-                if let Some(rest) = l.strip_prefix("  id:") {
-                    chunk_id = Some(rest.trim().trim_matches(['"', '\'']).to_string());
-                    break;
+    for chunk in split_patch_chunks(patch_text) {
+        if !is_llm_pi_ai_chunk(&chunk) {
+            continue;
+        }
+        let Some(allowed) = allowed_providers else {
+            for line in &chunk {
+                out.push_str(line);
+                out.push('\n');
+            }
+            continue;
+        };
+
+        let mut header: Vec<&str> = Vec::new();
+        let mut kept_provider_lines: Vec<&str> = Vec::new();
+        let mut trailer: Vec<&str> = Vec::new();
+        let mut providers_indent: Option<usize> = None;
+        let mut in_providers = false;
+        let mut after_providers = false;
+        let mut provider_key_indent: Option<usize> = None;
+        let mut keep_provider = false;
+        let mut matched_any = false;
+
+        for line in &chunk {
+            let trimmed = line.trim();
+            let indent = yaml_indent(line);
+            if !in_providers && !after_providers {
+                header.push(line);
+                if let Some((ind, key, _)) = parse_yaml_mapping_key(line) {
+                    if key == "providers" {
+                        providers_indent = Some(ind);
+                        in_providers = true;
+                    }
                 }
+                continue;
+            }
+            if in_providers {
+                let p_ind = providers_indent.unwrap_or(0);
+                if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= p_ind {
+                    in_providers = false;
+                    after_providers = true;
+                    trailer.push(line);
+                    continue;
+                }
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    if keep_provider {
+                        kept_provider_lines.push(line);
+                    }
+                    continue;
+                }
+                if provider_key_indent.is_none() && indent > p_ind {
+                    provider_key_indent = Some(indent);
+                }
+                if Some(indent) == provider_key_indent {
+                    if let Some((_, key, _)) = parse_yaml_mapping_key(line) {
+                        keep_provider = allowed.iter().any(|p| p.trim() == key);
+                        if keep_provider {
+                            matched_any = true;
+                        }
+                    } else {
+                        keep_provider = false;
+                    }
+                }
+                if keep_provider {
+                    kept_provider_lines.push(line);
+                }
+            } else {
+                trailer.push(line);
             }
         }
-        let is_llm_provider = match chunk_id.as_deref() {
-            Some(id) => id == "llm-pi-ai" || id.starts_with("llm-pi-ai-"),
-            None => false,
-        } && body.contains("providers:");
-        if is_llm_provider {
-            for line in &chunk {
+
+        if matched_any {
+            for line in header {
+                out.push_str(line);
+                out.push('\n');
+            }
+            for line in kept_provider_lines {
+                out.push_str(line);
+                out.push('\n');
+            }
+            for line in trailer {
                 out.push_str(line);
                 out.push('\n');
             }
@@ -1009,52 +1444,149 @@ fn extract_managed_provider_patch(web_patch_text: &str) -> String {
     out
 }
 
+pub(crate) fn write_managed_provider_patches(
+    workspace: &TempWorkspace,
+    real_home: &Path,
+    allowed_providers: &HashSet<String>,
+    include_global_patches: bool,
+) -> Result<(Vec<PathBuf>, BTreeMap<String, BTreeSet<String>>), String> {
+    let env_keys = collect_all_provider_env_keys(real_home);
+    let mut patches = Vec::new();
+    let mut sources: Vec<(PathBuf, &str)> = Vec::new();
+    if include_global_patches {
+        sources.push((
+            real_home.join("cordis.patch.yml"),
+            "managed-providers-global.patch.yml",
+        ));
+        sources.push((
+            real_home
+                .join("profiles")
+                .join(SDK_PROFILE)
+                .join("cordis.patch.yml"),
+            "managed-providers-sdk-preset.patch.yml",
+        ));
+    }
+    sources.push((
+        real_home.join("profiles").join("web").join("cordis.patch.yml"),
+        "managed-providers-web.patch.yml",
+    ));
+    sources.push((
+        real_home
+            .join("profiles")
+            .join("desktop")
+            .join("cordis.patch.yml"),
+        "managed-providers-desktop.patch.yml",
+    ));
+    for (src, out_file) in sources {
+        if !src.is_file() {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&src) {
+            let filtered = extract_managed_provider_patch_for(&text, Some(allowed_providers));
+            if !filtered.trim().is_empty() {
+                let filtered_path = workspace.root.join(out_file);
+                fs::write(&filtered_path, filtered)
+                    .map_err(|e| format!("写入托管 provider patch 失败: {e}"))?;
+                patches.push(filtered_path);
+            }
+        }
+    }
+    Ok((patches, env_keys))
+}
+
+pub(crate) fn model_lock_overlay_rows(
+    provider: &str,
+    model: &str,
+    effort: &str,
+    allowed_providers: &HashSet<String>,
+) -> Vec<Value> {
+    let mut default_cfg = serde_json::Map::new();
+    default_cfg.insert("provider".into(), Value::String(provider.trim().to_string()));
+    default_cfg.insert("model".into(), Value::String(model.trim().to_string()));
+    let eff = effort.trim();
+    if !eff.is_empty() {
+        default_cfg.insert("reasoningEffort".into(), Value::String(eff.to_string()));
+    }
+    let mut rows = vec![
+        json!({"id": "agent-default-model", "config": Value::Object(default_cfg)}),
+        json!({"id": "web", "disabled": true}),
+        json!({"id": "web-search-deepseek", "disabled": true}),
+        json!({"id": "web-deepseek-api", "disabled": true}),
+    ];
+    let allow_deepseek_api = allowed_providers
+        .iter()
+        .any(|p| matches!(p.trim(), "deepseek-official" | "deepseek-api"));
+    let allow_deepseek_account = allowed_providers
+        .iter()
+        .any(|p| p.trim() == "deepseek-account");
+    if !allow_deepseek_api {
+        rows.push(json!({"id": "llm-deepseek", "disabled": true}));
+    }
+    if !allow_deepseek_account {
+        rows.push(json!({"id": "llm-deepseek-account", "disabled": true}));
+    }
+    rows
+}
+
 fn build_overlay(
     workspace: &TempWorkspace,
     bridge_path: &Path,
+    target_model: Option<&DshConfig>,
     discover_mode: bool,
 ) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let real_home = original_dsh_home();
-    let mut original_patches = Vec::new();
-    let candidates = [
-        real_home.join("cordis.patch.yml"),
-        real_home
-            .join("profiles")
-            .join(SDK_PROFILE)
-            .join("cordis.patch.yml"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            let abs = fs::canonicalize(&c).unwrap_or(c);
-            if !original_patches.iter().any(|p: &PathBuf| p == &abs) {
-                original_patches.push(abs);
-            }
+    let allowed_providers: Option<HashSet<String>> = target_model.map(|cfg| {
+        let mut set = HashSet::new();
+        let p = cfg.provider.trim();
+        if !p.is_empty() {
+            set.insert(p.to_string());
         }
-    }
-
-    // Web / desktop profile patches are never passed raw: extract only managed LLM provider rows
-    // into our private workspace so provider/model discovery still works for both npm CLI (web)
-    // and DeepSeek Harness Desktop (desktop) without pulling in UI/tools/sandbox plugins.
-    for (profile_name, out_file) in [
-        ("web", "managed-providers-web.patch.yml"),
-        ("desktop", "managed-providers-desktop.patch.yml"),
-    ] {
-        let profile_patch = real_home
-            .join("profiles")
-            .join(profile_name)
-            .join("cordis.patch.yml");
-        if profile_patch.is_file() {
-            if let Ok(text) = fs::read_to_string(&profile_patch) {
-                let filtered = extract_managed_provider_patch(&text);
-                if !filtered.trim().is_empty() {
-                    let filtered_path = workspace.root.join(out_file);
-                    fs::write(&filtered_path, filtered)
-                        .map_err(|e| format!("写入托管 provider patch 失败: {e}"))?;
-                    original_patches.push(filtered_path);
+        set
+    });
+    let mut original_patches = Vec::new();
+    let provider_env_keys = if let Some(ref allowed) = allowed_providers {
+        let (filtered_patches, env_keys) =
+            write_managed_provider_patches(workspace, &real_home, allowed, true)?;
+        original_patches.extend(filtered_patches);
+        env_keys
+    } else {
+        let candidates = [
+            real_home.join("cordis.patch.yml"),
+            real_home
+                .join("profiles")
+                .join(SDK_PROFILE)
+                .join("cordis.patch.yml"),
+        ];
+        for c in candidates {
+            if c.is_file() {
+                let abs = fs::canonicalize(&c).unwrap_or(c);
+                if !original_patches.iter().any(|p: &PathBuf| p == &abs) {
+                    original_patches.push(abs);
                 }
             }
         }
-    }
+        for (profile_name, out_file) in [
+            ("web", "managed-providers-web.patch.yml"),
+            ("desktop", "managed-providers-desktop.patch.yml"),
+        ] {
+            let profile_patch = real_home
+                .join("profiles")
+                .join(profile_name)
+                .join("cordis.patch.yml");
+            if profile_patch.is_file() {
+                if let Ok(text) = fs::read_to_string(&profile_patch) {
+                    let filtered = extract_managed_provider_patch(&text);
+                    if !filtered.trim().is_empty() {
+                        let filtered_path = workspace.root.join(out_file);
+                        fs::write(&filtered_path, filtered)
+                            .map_err(|e| format!("写入托管 provider patch 失败: {e}"))?;
+                        original_patches.push(filtered_path);
+                    }
+                }
+            }
+        }
+        BTreeMap::new()
+    };
 
     let mut rows = vec![
         json!({"id": "hmr", "disabled": true}),
@@ -1085,16 +1617,50 @@ fn build_overlay(
         json!({"id": "mcp-manager", "disabled": true}),
     ];
 
-    let cred = snapshot_credentials(workspace, &real_home)?;
+    if let (Some(cfg), Some(allowed)) = (target_model, allowed_providers.as_ref()) {
+        rows.extend(model_lock_overlay_rows(
+            cfg.provider.trim(),
+            cfg.model.trim(),
+            cfg.reasoning_effort.trim(),
+            allowed,
+        ));
+    } else {
+        rows.push(json!({"id": "web", "disabled": true}));
+        rows.push(json!({"id": "web-search-deepseek", "disabled": true}));
+        rows.push(json!({"id": "web-deepseek-api", "disabled": true}));
+    }
+
+    let cred = snapshot_credentials_for(
+        workspace,
+        &real_home,
+        allowed_providers.as_ref(),
+        &provider_env_keys,
+    )?;
     rows.push(json!({
         "id": "credentials",
         "config": {"path": path_str(&cred), "watch": false}
     }));
+
+    let mut bridge_cfg = json!({
+        "controlDir": path_str(&workspace.control),
+        "discover": discover_mode
+    });
+    if let Some(cfg) = target_model {
+        let mut expected = json!({
+            "provider": cfg.provider.trim(),
+            "model": cfg.model.trim()
+        });
+        let eff = cfg.reasoning_effort.trim();
+        if !eff.is_empty() {
+            expected["reasoningEffort"] = Value::String(eff.to_string());
+        }
+        bridge_cfg["expectedModel"] = expected;
+    }
     rows.push(json!({
         "insert": [{
             "id": "vernier-live",
             "name": path_str(bridge_path),
-            "config": {"controlDir": path_str(&workspace.control), "discover": discover_mode}
+            "config": bridge_cfg
         }]
     }));
 
@@ -1289,16 +1855,29 @@ struct Client {
     catalog_cv: Condvar,
     close_lock: Mutex<()>,
     teardown_done: AtomicBool,
+    expected_model: Option<(String, String, String)>,
     workspace: TempWorkspace,
     job: Job,
 }
 
 impl Client {
-    fn spawn(launcher: &Launcher, discover_mode: bool) -> Result<Arc<Self>, String> {
+    fn spawn(
+        launcher: &Launcher,
+        target_model: Option<&DshConfig>,
+        discover_mode: bool,
+    ) -> Result<Arc<Self>, String> {
         let workspace = TempWorkspace::create()?;
         let bridge_path = workspace.root.join("vernier-bridge.mjs");
         fs::write(&bridge_path, BRIDGE_MJS).map_err(|e| format!("写入 DSH bridge 失败: {e}"))?;
-        let (overlay, original_patches) = build_overlay(&workspace, &bridge_path, discover_mode)?;
+        let (overlay, original_patches) =
+            build_overlay(&workspace, &bridge_path, target_model, discover_mode)?;
+        let expected_model = target_model.map(|c| {
+            (
+                c.provider.trim().to_string(),
+                c.model.trim().to_string(),
+                c.reasoning_effort.trim().to_string(),
+            )
+        });
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let mut cmd = Command::new(&launcher.program);
@@ -1369,6 +1948,7 @@ impl Client {
             catalog_cv: Condvar::new(),
             close_lock: Mutex::new(()),
             teardown_done: AtomicBool::new(false),
+            expected_model,
             workspace,
             job,
         });
@@ -1549,6 +2129,77 @@ impl Client {
                     let session = lock(&self.sessions).get(sid).cloned();
                     if let Some(session) = session {
                         session.push_delta(text);
+                    }
+                }
+                "vernier/agent" => {
+                    let sid = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let err_msg = match params.get("error").and_then(Value::as_str) {
+                        Some("model-expected-missing") => {
+                            Some("DSH 运行时未收到预期模型配置，已拒绝执行".to_string())
+                        }
+                        Some("model-unavailable") => {
+                            Some("DSH 运行时无法确认实际模型，已拒绝执行".to_string())
+                        }
+                        Some("model-mismatch") => {
+                            let actual = params
+                                .get("model")
+                                .and_then(Value::as_object)
+                                .map(|m| {
+                                    let p = m.get("provider").and_then(Value::as_str).unwrap_or("");
+                                    let id = m.get("model").and_then(Value::as_str).unwrap_or("");
+                                    format!("{p}/{id}")
+                                })
+                                .unwrap_or_else(|| "未知".into());
+                            let expected = self
+                                .expected_model
+                                .as_ref()
+                                .map(|(p, m, _)| format!("{p}/{m}"))
+                                .unwrap_or_else(|| "未知".into());
+                            Some(format!(
+                                "DSH 运行时模型不匹配（期望 {expected}，实际 {actual}），已拒绝执行"
+                            ))
+                        }
+                        Some(_) => Some("DSH 运行时模型校验失败，已拒绝执行".to_string()),
+                        None => {
+                            if let Some((ep, em, ee)) = self.expected_model.as_ref() {
+                                let actual = params.get("model").and_then(Value::as_object);
+                                match actual {
+                                    None => Some(
+                                        "DSH 运行时未上报实际模型信息，已拒绝执行".to_string(),
+                                    ),
+                                    Some(m) => {
+                                        let ap =
+                                            m.get("provider").and_then(Value::as_str).unwrap_or("");
+                                        let am =
+                                            m.get("model").and_then(Value::as_str).unwrap_or("");
+                                        let ae = m
+                                            .get("reasoningEffort")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if ap != ep || am != em || ae != ee {
+                                            Some(format!(
+                                                "DSH 运行时模型校验失败（期望 {ep}/{em}，实际 {ap}/{am}），已拒绝执行"
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(msg) = err_msg {
+                        let session = lock(&self.sessions).get(sid).cloned();
+                        if let Some(session) = session {
+                            session.fail(&msg);
+                        } else {
+                            self.fail_all(&msg);
+                        }
                     }
                 }
                 "vernier/catalog" => {
@@ -1833,7 +2484,7 @@ fn get_persistent_client(config: &DshConfig) -> Result<Arc<Client>, String> {
     }
 
     let generation = lock(manager()).generation;
-    let client = Client::spawn(&launcher, false)?;
+    let client = Client::spawn(&launcher, Some(config), false)?;
     let token = fresh_uuid();
     {
         let mut m = lock(manager());
@@ -1874,7 +2525,7 @@ fn get_persistent_client(config: &DshConfig) -> Result<Arc<Client>, String> {
 /// 发现 DSH 可用模型目录。
 pub fn discover(config: &DshConfig) -> Result<Vec<DshModel>, String> {
     let launcher = resolve_launcher(&config.executable_path())?;
-    let client = Client::spawn(&launcher, true)?;
+    let client = Client::spawn(&launcher, None, true)?;
     struct ProbeGuard(Arc<Client>);
     impl Drop for ProbeGuard {
         fn drop(&mut self) {
@@ -2442,5 +3093,333 @@ mod tests {
         assert!(extracted.contains("open-design:"));
         assert!(!extracted.contains("ui-chat"));
         assert!(!extracted.contains("dsh-ops-shell"));
+    }
+
+    #[test]
+    fn collect_provider_env_keys_and_filter_managed_provider_patch() {
+        let patch = concat!(
+            "- id: agent-default-model\n",
+            "  config:\n",
+            "    provider: open-design\n",
+            "    model: kimi-k3.2-flash\n",
+            "- id: llm-pi-ai\n",
+            "  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n",
+            "  config:\n",
+            "    providers:\n",
+            "      opencode-go:\n",
+            "        apiKeyEnv: OPENCODE_GO_API_KEY\n",
+            "        models:\n",
+            "          - id: deepseek-v4.1-flash\n",
+            "      open-design:\n",
+            "        apiKeyEnv: OPEN_DESIGN_API_KEY\n",
+            "        baseURL: https://example.invalid/v1\n",
+            "        models:\n",
+            "          - id: kimi-k3.2-flash\n",
+            "      custom-gw:\n",
+            "        apiKeyEnv: \"MY_CUSTOM_GW_KEY\"\n",
+            "        models:\n",
+            "          - id: custom-1\n",
+            "- id: web-deepseek-api\n",
+            "  config:\n",
+            "    fetchBilling: account\n"
+        );
+        let env_keys = collect_provider_env_keys(patch);
+        assert!(env_keys["opencode-go"].contains("OPENCODE_GO_API_KEY"));
+        assert!(env_keys["open-design"].contains("OPEN_DESIGN_API_KEY"));
+        assert!(env_keys["custom-gw"].contains("MY_CUSTOM_GW_KEY"));
+
+        let only_opencode: HashSet<String> = ["opencode-go".to_string()].into_iter().collect();
+        let filtered = extract_managed_provider_patch_for(patch, Some(&only_opencode));
+        assert!(filtered.contains("id: llm-pi-ai"));
+        assert!(filtered.contains("opencode-go:"));
+        assert!(filtered.contains("OPENCODE_GO_API_KEY"));
+        assert!(!filtered.contains("open-design:"));
+        assert!(!filtered.contains("OPEN_DESIGN_API_KEY"));
+        assert!(!filtered.contains("custom-gw:"));
+        assert!(!filtered.contains("agent-default-model"));
+        assert!(!filtered.contains("web-deepseek-api"));
+
+        let multi: HashSet<String> = ["opencode-go".to_string(), "custom-gw".to_string()]
+            .into_iter()
+            .collect();
+        let filtered_multi = extract_managed_provider_patch_for(patch, Some(&multi));
+        assert!(filtered_multi.contains("opencode-go:"));
+        assert!(filtered_multi.contains("custom-gw:"));
+        assert!(!filtered_multi.contains("open-design:"));
+
+        let unmatched: HashSet<String> = ["deepseek-account".to_string()].into_iter().collect();
+        let filtered_empty = extract_managed_provider_patch_for(patch, Some(&unmatched));
+        assert!(filtered_empty.trim().is_empty());
+    }
+
+    #[test]
+    fn filter_credentials_yaml_whitelists_single_and_multi_providers() {
+        let fake_creds = concat!(
+            "version: 1\n",
+            "records:\n",
+            "  client-connection/browser-session:\n",
+            "    kind: synthetic\n",
+            "    payload: FAKE_BROWSER_SESSION\n",
+            "  deepseek-account-platform/device:\n",
+            "    kind: synthetic\n",
+            "    payload: FAKE_DS_DEVICE\n",
+            "  deepseek-account-platform/default:\n",
+            "    kind: synthetic\n",
+            "    payload: FAKE_DS_ACCOUNT_TOKEN\n",
+            "  codex-subscription/accounts:\n",
+            "    kind: synthetic\n",
+            "    payload: FAKE_CODEX_RECORD\n",
+            "  client-remote-connection/browser-session:\n",
+            "    kind: synthetic\n",
+            "    payload: FAKE_REMOTE_SESSION\n",
+            "refs:\n",
+            "  OPENCODE_GO_API_KEY: FAKE_OPENCODE_KEY\n",
+            "  OPENAI_CODEX_SUBSCRIPTION_OAUTH: FAKE_CODEX_OAUTH\n",
+            "  OPEN_DESIGN_API_KEY: FAKE_OPENDESIGN_KEY\n",
+            "  OPENDESIGN_CONTROL_KEY: FAKE_OPENDESIGN_CTRL\n",
+            "  DEEPSEEK_API_KEY: FAKE_DEEPSEEK_API_KEY\n",
+            "  MY_CUSTOM_GW_KEY: FAKE_CUSTOM_KEY\n"
+        );
+        let mut env_keys = BTreeMap::new();
+        env_keys.insert(
+            "opencode-go".to_string(),
+            ["OPENCODE_GO_API_KEY".to_string()].into_iter().collect(),
+        );
+        env_keys.insert(
+            "open-design".to_string(),
+            ["OPEN_DESIGN_API_KEY".to_string()].into_iter().collect(),
+        );
+        env_keys.insert(
+            "custom-gw".to_string(),
+            ["MY_CUSTOM_GW_KEY".to_string()].into_iter().collect(),
+        );
+
+        // 1) opencode-go only: strip deepseek-account and all unrelated records/refs
+        let out_oc = filter_credentials_yaml(
+            fake_creds,
+            &["opencode-go".to_string()].into_iter().collect(),
+            &env_keys,
+        );
+        assert!(out_oc.contains("version: 1"));
+        assert!(out_oc.contains("records: {}"));
+        assert!(out_oc.contains("OPENCODE_GO_API_KEY: FAKE_OPENCODE_KEY"));
+        for forbidden in [
+            "FAKE_DS_ACCOUNT_TOKEN",
+            "FAKE_DS_DEVICE",
+            "FAKE_BROWSER_SESSION",
+            "FAKE_REMOTE_SESSION",
+            "FAKE_CODEX_RECORD",
+            "FAKE_CODEX_OAUTH",
+            "FAKE_OPENDESIGN_KEY",
+            "FAKE_OPENDESIGN_CTRL",
+            "FAKE_DEEPSEEK_API_KEY",
+            "FAKE_CUSTOM_KEY",
+        ] {
+            assert!(!out_oc.contains(forbidden), "unexpected secret leaked: {forbidden}");
+        }
+
+        // 2) open-design only: do not keep OPENDESIGN_CONTROL_KEY or deepseek-account
+        let out_od = filter_credentials_yaml(
+            fake_creds,
+            &["open-design".to_string()].into_iter().collect(),
+            &env_keys,
+        );
+        assert!(out_od.contains("records: {}"));
+        assert!(out_od.contains("OPEN_DESIGN_API_KEY: FAKE_OPENDESIGN_KEY"));
+        assert!(!out_od.contains("FAKE_OPENDESIGN_CTRL"));
+        assert!(!out_od.contains("FAKE_DS_ACCOUNT_TOKEN"));
+        assert!(!out_od.contains("FAKE_OPENCODE_KEY"));
+
+        // 3) deepseek-account only: keep deepseek-account-platform/* records, strip all refs
+        let out_ds = filter_credentials_yaml(
+            fake_creds,
+            &["deepseek-account".to_string()].into_iter().collect(),
+            &env_keys,
+        );
+        assert!(out_ds.contains("FAKE_DS_ACCOUNT_TOKEN"));
+        assert!(out_ds.contains("FAKE_DS_DEVICE"));
+        assert!(out_ds.contains("refs: {}"));
+        assert!(!out_ds.contains("FAKE_OPENCODE_KEY"));
+        assert!(!out_ds.contains("FAKE_OPENDESIGN_KEY"));
+        assert!(!out_ds.contains("FAKE_DEEPSEEK_API_KEY"));
+        assert!(!out_ds.contains("FAKE_BROWSER_SESSION"));
+
+        // 4) Multi-provider team (opencode-go + custom-gw + deepseek-account)
+        let out_multi = filter_credentials_yaml(
+            fake_creds,
+            &[
+                "opencode-go".to_string(),
+                "custom-gw".to_string(),
+                "deepseek-account".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            &env_keys,
+        );
+        assert!(out_multi.contains("FAKE_OPENCODE_KEY"));
+        assert!(out_multi.contains("FAKE_CUSTOM_KEY"));
+        assert!(out_multi.contains("FAKE_DS_ACCOUNT_TOKEN"));
+        assert!(!out_multi.contains("FAKE_OPENDESIGN_KEY"));
+        assert!(!out_multi.contains("FAKE_CODEX_OAUTH"));
+        assert!(!out_multi.contains("FAKE_DEEPSEEK_API_KEY"));
+        assert!(!out_multi.contains("FAKE_BROWSER_SESSION"));
+    }
+
+    #[test]
+    fn model_lock_overlay_rows_disables_web_and_unselected_deepseek_routes() {
+        let rows = model_lock_overlay_rows(
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            "high",
+            &["opencode-go".to_string()].into_iter().collect(),
+        );
+        let default_model = rows
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some("agent-default-model"))
+            .expect("agent-default-model row missing");
+        assert_eq!(
+            default_model.pointer("/config/provider").and_then(Value::as_str),
+            Some("opencode-go")
+        );
+        assert_eq!(
+            default_model.pointer("/config/model").and_then(Value::as_str),
+            Some("deepseek-v4.1-flash")
+        );
+        assert_eq!(
+            default_model
+                .pointer("/config/reasoningEffort")
+                .and_then(Value::as_str),
+            Some("high")
+        );
+        for disabled_id in [
+            "web",
+            "web-search-deepseek",
+            "web-deepseek-api",
+            "llm-deepseek",
+            "llm-deepseek-account",
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(disabled_id))
+                .unwrap_or_else(|| panic!("missing disabled row {disabled_id}"));
+            assert_eq!(row.get("disabled").and_then(Value::as_bool), Some(true));
+        }
+
+        let ds_rows = model_lock_overlay_rows(
+            "deepseek-account",
+            "deepseek-flash",
+            "",
+            &["deepseek-account".to_string()].into_iter().collect(),
+        );
+        assert!(ds_rows
+            .iter()
+            .any(|r| r.get("id").and_then(Value::as_str) == Some("llm-deepseek")
+                && r.get("disabled").and_then(Value::as_bool) == Some(true)));
+        assert!(!ds_rows
+            .iter()
+            .any(|r| r.get("id").and_then(Value::as_str) == Some("llm-deepseek-account")));
+    }
+
+    #[test]
+    fn dsh_live_bridge_enforces_expected_model_fail_closed() {
+        let dir = TestDir::new("bridge-model-lock");
+        let bridge_path = dir.0.join("bridge.mjs");
+        let runner = dir.0.join("run.mjs");
+        fs::write(&bridge_path, BRIDGE_MJS).unwrap();
+        let script = r#"
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+import { apply } from './bridge.mjs'
+
+const emitted = []
+const originalWrite = process.stdout.write.bind(process.stdout)
+process.stdout.write = (chunk) => {
+  for (const line of String(chunk).split('\n')) {
+    if (line.trim()) emitted.push(JSON.parse(line))
+  }
+  return true
+}
+
+function makeCtx() {
+  const handlers = new Map()
+  return {
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, [])
+      handlers.get(event).push(fn)
+    },
+    get() { return undefined },
+    effect() {},
+    async fireCreated(agent) {
+      for (const fn of handlers.get('agent/created') || []) await fn({ agent })
+    },
+  }
+}
+
+const makeAgent = (id, model) => ({
+  session: { id },
+  model: model === undefined ? undefined : { current: () => model },
+})
+
+// 1) Matching model passes and emits vernier/agent with actual model
+const ctx1 = makeCtx()
+apply(ctx1, {
+  discover: false,
+  expectedModel: { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+})
+await ctx1.fireCreated(makeAgent('s-ok', { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }))
+assert(emitted.some((e) => e.method === 'vernier/agent' && e.params.sessionId === 's-ok' && !e.params.error))
+
+// 2) Missing/null model rejects
+emitted.length = 0
+await assert.rejects(() => ctx1.fireCreated(makeAgent('s-null', null)), /无法确认实际模型/)
+assert(emitted.some((e) => e.method === 'vernier/agent' && e.params.error === 'model-unavailable'))
+
+// 3) Wrong provider rejects
+emitted.length = 0
+await assert.rejects(
+  () => ctx1.fireCreated(makeAgent('s-wrong', { provider: 'deepseek-account', model: 'deepseek-flash' })),
+  /模型隔离校验失败/,
+)
+assert(emitted.some((e) => e.method === 'vernier/agent' && e.params.error === 'model-mismatch'))
+
+// 4) Missing expectedModel config rejects
+emitted.length = 0
+const ctxMissing = makeCtx()
+apply(ctxMissing, { discover: false })
+await assert.rejects(
+  () => ctxMissing.fireCreated(makeAgent('s-cfg', { provider: 'opencode-go', model: 'deepseek-v4.1-flash' })),
+  /未指定预期模型/,
+)
+assert(emitted.some((e) => e.method === 'vernier/agent' && e.params.error === 'model-expected-missing'))
+
+// 5) Discover mode skips agent/created model check
+const ctxDiscover = makeCtx()
+apply(ctxDiscover, { discover: true })
+await ctxDiscover.fireCreated(makeAgent('s-disc', null))
+
+void pathToFileURL
+originalWrite(JSON.stringify({ ok: true }) + '\n')
+"#;
+        fs::write(&runner, script).unwrap();
+        let launcher = match resolve_launcher(&runner.to_string_lossy()) {
+            Ok(l) => l,
+            Err(_) => {
+                eprintln!("跳过 dsh bridge 测试：当前环境没有可用 node");
+                return;
+            }
+        };
+        let output = Command::new(&launcher.program)
+            .arg(&runner)
+            .current_dir(&dir.0)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run node bridge test");
+        assert!(
+            output.status.success(),
+            "dsh bridge test failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("\"ok\":true"));
     }
 }

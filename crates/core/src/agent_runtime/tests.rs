@@ -2576,6 +2576,7 @@ let patch = '';
 for (let i = 0; i < argv.length; i++) { if (argv[i] === '--patch' && argv[i + 1]) patch = argv[i + 1]; }
 let controlDir = '';
 let rootSid = '';
+let expectedModel = null;
 let teamStarted = false;
 try {
   const rows = JSON.parse(fs.readFileSync(patch, 'utf8'));
@@ -2585,6 +2586,7 @@ try {
         if (item && item.id === 'vernier-agent-runtime-bridge' && item.config) {
           controlDir = item.config.controlDir || '';
           rootSid = item.config.sessionId || '';
+          expectedModel = item.config.expectedModel || null;
         }
       }
     }
@@ -2606,7 +2608,7 @@ rl.on('line', (line) => {
   } else if (msg.method === 'session/working-directory/get') {
     if (params.sessionId) rootSid = String(params.sessionId);
     send({ jsonrpc: '2.0', id, result: {} });
-    send({ jsonrpc: '2.0', method: 'vernier/agent', params: { sessionId: rootSid, tools: cfg.rootTools } });
+    send({ jsonrpc: '2.0', method: 'vernier/agent', params: { sessionId: rootSid, tools: cfg.rootTools, model: expectedModel } });
   } else if (msg.method === 'session/prompt') {
     mark('lead-prompt');
     send({ jsonrpc: '2.0', id, result: { messageId: 'm' } });

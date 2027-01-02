@@ -9,6 +9,43 @@ function emit(method, params) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n')
 }
 
+function modelOf(agent) {
+  try {
+    const current = agent && agent.model && typeof agent.model.current === 'function'
+      ? agent.model.current()
+      : undefined
+    if (!current || typeof current !== 'object') return null
+    const out = { provider: String(current.provider || ''), model: String(current.model || '') }
+    if (typeof current.reasoningEffort === 'string' && current.reasoningEffort) {
+      out.reasoningEffort = current.reasoningEffort
+    }
+    return out
+  } catch {
+    return null
+  }
+}
+
+function normalizeExpectedModel(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) return null
+  const out = { provider, model }
+  if (typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim()) {
+    out.reasoningEffort = raw.reasoningEffort.trim()
+  }
+  return out
+}
+
+function sameModel(actual, expected) {
+  if (!actual || !expected) return false
+  if (String(actual.provider || '') !== String(expected.provider || '')) return false
+  if (String(actual.model || '') !== String(expected.model || '')) return false
+  const actualEffort = typeof actual.reasoningEffort === 'string' ? actual.reasoningEffort : ''
+  const expectedEffort = typeof expected.reasoningEffort === 'string' ? expected.reasoningEffort : ''
+  return actualEffort === expectedEffort
+}
+
 export function apply(ctx, config = {}) {
   const ctrlDir = typeof config.controlDir === 'string' ? config.controlDir : ''
   const cancelled = new Set()
@@ -77,6 +114,32 @@ export function apply(ctx, config = {}) {
     } catch {
       // Best-effort marker polling.
     }
+  }
+
+  if (config.discover !== true) {
+    const expectedModel = normalizeExpectedModel(config.expectedModel)
+    ctx.on('agent/created', ({ agent }) => {
+      let sessionId = ''
+      try {
+        sessionId = agent && agent.session && agent.session.id != null ? String(agent.session.id) : ''
+      } catch {
+        sessionId = ''
+      }
+      if (!expectedModel) {
+        emit('vernier/agent', { sessionId, error: 'model-expected-missing' })
+        throw new Error('未指定预期模型，拒绝执行')
+      }
+      const actualModel = modelOf(agent)
+      if (!actualModel || !actualModel.provider || !actualModel.model) {
+        emit('vernier/agent', { sessionId, error: 'model-unavailable' })
+        throw new Error('无法确认实际模型，拒绝执行')
+      }
+      if (!sameModel(actualModel, expectedModel)) {
+        emit('vernier/agent', { sessionId, error: 'model-mismatch', model: actualModel })
+        throw new Error('模型隔离校验失败')
+      }
+      emit('vernier/agent', { sessionId, model: actualModel })
+    }, { global: true })
   }
 
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {

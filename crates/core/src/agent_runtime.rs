@@ -1333,6 +1333,7 @@ fn stage_skill_file(dir: &Path, id: &str, raw: &str) -> Result<(), String> {
 struct PreparedWorkspace {
     #[allow(dead_code)]
     bridge_path: PathBuf,
+    provider_patches: Vec<PathBuf>,
     overlay: PathBuf,
     skill_stages: Vec<SkillStage>,
 }
@@ -1509,7 +1510,37 @@ fn prepare_workspace(
     }
 
     let real_home = dsh::original_dsh_home();
-    let credentials = dsh::snapshot_credentials(workspace, &real_home)?;
+    let mut allowed_providers = HashSet::new();
+    let root_provider = root.model.provider.trim();
+    if !root_provider.is_empty() {
+        allowed_providers.insert(root_provider.to_string());
+    }
+    for delegation in &root.delegations {
+        let p = delegation.model.provider.trim();
+        if !p.is_empty() {
+            allowed_providers.insert(p.to_string());
+        }
+    }
+    for role in roles {
+        let p = role.model.provider.trim();
+        if !p.is_empty() {
+            allowed_providers.insert(p.to_string());
+        }
+        for delegation in &role.delegations {
+            let dp = delegation.model.provider.trim();
+            if !dp.is_empty() {
+                allowed_providers.insert(dp.to_string());
+            }
+        }
+    }
+    let (provider_patches, provider_env_keys) =
+        dsh::write_managed_provider_patches(workspace, &real_home, &allowed_providers, true)?;
+    let credentials = dsh::snapshot_credentials_for(
+        workspace,
+        &real_home,
+        Some(&allowed_providers),
+        &provider_env_keys,
+    )?;
 
     let role_specs: Vec<Value> = roles
         .iter()
@@ -1529,6 +1560,7 @@ fn prepare_workspace(
         "sessionId": session_id,
         "cwd": dsh::path_str(cwd),
         "mode": if team_roles.is_some() { "team" } else { "chat" },
+        "expectedModel": resolved_model_json(&root.model),
         "roleSpecs": role_specs
     });
     if let Some(roles) = team_roles {
@@ -1542,7 +1574,7 @@ fn prepare_workspace(
         "config": bridge_config
     }));
 
-    let rows = vec![
+    let mut rows = vec![
         json!({"id": "hmr", "disabled": true}),
         json!({"id": "mcp-resources", "disabled": true}),
         json!({"id": "skill-office", "disabled": true}),
@@ -1556,14 +1588,21 @@ fn prepare_workspace(
             "id": "credentials",
             "config": {"path": dsh::path_str(&credentials), "watch": false}
         }),
-        json!({"insert": insert}),
     ];
+    rows.extend(dsh::model_lock_overlay_rows(
+        &root.model.provider,
+        &root.model.model,
+        &root.model.effort,
+        &allowed_providers,
+    ));
+    rows.push(json!({"insert": insert}));
     let overlay = workspace.root().join("vernier-agent-runtime.patch.yml");
     let body = serde_json::to_vec_pretty(&Value::Array(rows))
         .map_err(|e| format!("生成 DSH overlay 失败：{e}"))?;
     fs::write(&overlay, body).map_err(|e| format!("写入 DSH overlay 失败：{e}"))?;
     Ok(PreparedWorkspace {
         bridge_path,
+        provider_patches,
         overlay,
         skill_stages,
     })
@@ -1632,16 +1671,16 @@ impl Runtime {
         workspace: TempWorkspace,
         dsh_home: &Path,
         cwd: &Path,
+        provider_patches: &[PathBuf],
         overlay: &Path,
         tokens: &[(String, String)],
     ) -> Result<Arc<Self>, String> {
         let mut cmd = Command::new(&launcher.program);
-        cmd.args(&launcher.prefix)
-            .arg("--profile")
-            .arg(SDK_PROFILE)
-            .arg("--patch")
-            .arg(overlay)
-            .current_dir(cwd);
+        cmd.args(&launcher.prefix).arg("--profile").arg(SDK_PROFILE);
+        for p in provider_patches {
+            cmd.arg("--patch").arg(p);
+        }
+        cmd.arg("--patch").arg(overlay).current_dir(cwd);
         apply_isolated_child_env(
             &mut cmd,
             workspace.root(),
@@ -2130,10 +2169,14 @@ fn verify_agent_tools(
             if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
                 continue;
             }
-            if params.get("error").is_some() {
-                return Err(OutcomeError::Plain(
-                    "DSH 运行时未能提供工具清单".into(),
-                ));
+            if let Some(err_code) = params.get("error").and_then(Value::as_str) {
+                let msg = match err_code {
+                    "model-expected-missing" => "DSH 运行时未收到预期主控模型配置，已拒绝继续",
+                    "model-unavailable" => "DSH 运行时未能确认主控模型信息，已拒绝继续",
+                    "model-mismatch" => "DSH 运行时主控模型不匹配，已拒绝继续",
+                    _ => "DSH 运行时未能提供工具清单",
+                };
+                return Err(OutcomeError::Plain(msg.into()));
             }
             let Some(items) = params.get("tools").and_then(Value::as_array) else {
                 return Err(OutcomeError::Plain("DSH 工具清单格式异常".into()));
@@ -2148,13 +2191,15 @@ fn verify_agent_tools(
                 }
                 actual.push(name.to_string());
             }
-            let model_check = params
-                .get("model")
-                .filter(|value| !value.is_null())
-                .map(|model| model_matches_expected(&spec.model, model));
+            let model_val = params.get("model").filter(|value| !value.is_null()).cloned();
             while rt.try_next_notification().is_some() {}
             verify_tool_set(&actual, &expected)?;
-            if let Some(Err(message)) = model_check {
+            let Some(model) = model_val else {
+                return Err(OutcomeError::Plain(
+                    "DSH 运行时未上报主控模型信息，已拒绝继续".into(),
+                ));
+            };
+            if let Err(message) = model_matches_expected(&spec.model, &model) {
                 return Err(OutcomeError::Plain(format!(
                     "DSH 运行时模型校验失败：{message}"
                 )));
@@ -2616,6 +2661,7 @@ fn run_turn_process(
         Err(e) => return TurnRun::Failed { message: e },
     };
     let PreparedWorkspace {
+        provider_patches,
         overlay,
         skill_stages,
         ..
@@ -2633,7 +2679,15 @@ fn run_turn_process(
         Err(e) => return TurnRun::Failed { message: e },
     };
     let tokens = token_envs(root_grant.token(), role_grants);
-    let rt = match Runtime::spawn(&launcher, workspace, home, &cwd, &overlay, &tokens) {
+    let rt = match Runtime::spawn(
+        &launcher,
+        workspace,
+        home,
+        &cwd,
+        &provider_patches,
+        &overlay,
+        &tokens,
+    ) {
         Ok(rt) => rt,
         Err(e) => {
             return TurnRun::Failed {
@@ -3202,6 +3256,7 @@ pub fn team(
     let root_sid = new_runtime_session_id();
     let bridge_roles = team_bridge_roles(&resolved);
     let PreparedWorkspace {
+        provider_patches,
         overlay,
         skill_stages,
         ..
@@ -3219,7 +3274,15 @@ pub fn team(
         Err(e) => fail_team!("{e}"),
     };
     let tokens = token_envs(lead_grant.token(), &role_grants);
-    let rt = match Runtime::spawn(&launcher, workspace, &team_home, &cwd, &overlay, &tokens) {
+    let rt = match Runtime::spawn(
+        &launcher,
+        workspace,
+        &team_home,
+        &cwd,
+        &provider_patches,
+        &overlay,
+        &tokens,
+    ) {
         Ok(rt) => rt,
         Err(e) => fail_team!("启动 DSH 失败：{}", sanitize_error_text(&e)),
     };
